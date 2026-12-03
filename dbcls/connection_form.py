@@ -102,14 +102,10 @@ class Field:
             index = 0
         self.set(self.options[(index + step) % len(self.options)])
 
-    def handle_key(self, key, is_text: bool) -> None:
+    def handle_key(self, key) -> None:
         if self.kind != 'text':
             return
-        # is_text: the editor reads the mouse wheel and the function keys as
-        # codes that look printable, and a field must not type those.  The bar
-        # still gets every key — Backspace and the arrows arrive as codes of
-        # exactly that kind, and they are what it is here to handle.
-        self.bar._edit_key(key, is_text)
+        self.bar._edit_key(key)
 
 
 class ConnectionForm:
@@ -486,7 +482,7 @@ class ConnectionForm:
         if key in KEY_ENTER:        # a plain Enter on a text row moves on
             self._move(1)
             return
-        field.handle_key(key, self.shell.last_key_was_text)
+        field.handle_key(key)
 
     def _move(self, step: int) -> None:
         count = len(self.visible_fields())

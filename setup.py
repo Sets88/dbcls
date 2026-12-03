@@ -34,7 +34,7 @@ def get_long_description():
 
 setup(
     name='dbcls',
-    version='1.4.15',
+    version='1.5.0',
     license='BSD',
     author='Maksim Nikitenko',
     author_email='iam@sets88.com',

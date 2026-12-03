@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from dbcls.editor import K, Lexer, TextBuffer, key_alt, key_ctrl
+from dbcls.editor import K, Lexer, TextBuffer, key_alt, key_ctrl, key_text
 from dbcls.llm.chat import (
     ALLOW, ALLOW_FOR_CHAT, ANSWER_TOOL, ASK_TOOL, CANCELLED, DENY, DISMISSED_QUESTION,
     ALLOW_WITH_NOTE, DENY_WITH_NOTE, EDIT, FINISH_NOW, MORE_ROUNDS, RESULT_TOOL, SHOW_TOOL,
@@ -98,8 +98,6 @@ class FakeEditor:
         self.notifications = []
         self.redraws = 0
         self.rows = []
-        # The real editor sets this per keystroke; tests type real characters.
-        self.last_key_was_text = True
         # What the plugin registers into when register() is exercised whole.
         self.vars = {}
         self.extra_help_pages = {}
@@ -1302,7 +1300,7 @@ async def _noop():
 
 def type_text(chat, text):
     for ch in text:
-        chat.handle_key(K(ord(ch)))
+        chat.handle_key(key_text(ch))
 
 
 class TestTypedAnswers:

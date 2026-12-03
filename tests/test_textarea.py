@@ -13,6 +13,7 @@ from dbcls.editor import (
     TextArea,
     TextView,
     key_alt,
+    key_text,
 )
 
 
@@ -380,19 +381,28 @@ class TestEditingKeys:
     def test_a_special_key_is_never_typed_as_text(self):
         """curses constants sit in the printable Unicode range — KEY_MOUSE is
         409 ('ƙ'), F5 is 269 ('č') — so a key code that merely looks printable
-        must not be inserted.  Only the dispatcher knows which is which."""
+        must not be inserted."""
         for code in (409, 269, 410, 257):        # KEY_MOUSE, F5, KEY_RESIZE, KEY_MIN
             _scr, area = make_area()
-            assert area.handle_key(K(code), False) is False
+            assert area.handle_key(K(code)) is False
             assert area.text == ''
 
     def test_typed_characters_beyond_ascii_still_insert(self):
-        """The same codes are legitimate text when they came from the keyboard,
-        so the fix must not be a range check: 'ā' is 257, the same as KEY_MIN."""
+        """The same numbers are legitimate text when they came from the
+        keyboard — 'ā' is 257, the same as KEY_MIN — and the typed one carries
+        KEY_TEXT, which is all that tells the two apart."""
         _scr, area = make_area()
-        for ch in 'āяč':
-            assert area.handle_key(K(ord(ch)), True) is True
-        assert area.text == 'āяč'
+        for ch in 'āяč†':
+            assert area.handle_key(key_text(ch)) is True
+        assert area.text == 'āяč†'
+
+    def test_latin_1_needs_no_mark(self):
+        """Below KEY_MIN there is no key code to be mistaken for."""
+        _scr, area = make_area()
+        for ch in 'é®':
+            assert key_text(ch) == K(ord(ch))
+            assert area.handle_key(K(ord(ch))) is True
+        assert area.text == 'é®'
 
 
 class TestSetText:

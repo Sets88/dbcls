@@ -49,14 +49,24 @@ SHEET_PROMPT_KINDS = SHEET_KINDS
 #   bit 1  KEY_PREFIX_BIT — tmux-style prefix was used
 #   bit 2+ key value      — Unicode codepoint or curses constant, shifted left 2
 #
+# In the key value, KEY_TEXT marks a typed character from curses.KEY_MIN (257)
+# up.  That is where the curses key codes begin, and without the mark a
+# character and a key code of the same number are one value: 'ą' is 261, which
+# is KEY_RIGHT, and typing it moved the cursor.  Below KEY_MIN there is no key
+# code to be mistaken for, so ASCII and Latin-1 stay the plain K(ord(c)).
+#
 # Examples:
 #   plain 't'   = K(ord('t'))  = 464
 #   Alt+T       = key_alt(ord('t'))  = 465
 #   Prefix + T  = key_pfx(ord('t')) = 466
 #   curses UP   = K(curses.KEY_UP)  (curses constant << 2)
+#   typed 'я'   = key_text('я')  = K(ord('я') | KEY_TEXT)
 
 KEY_ESC_BIT      = 0b01   # bit 0
 KEY_PREFIX_BIT   = 0b10   # bit 1
+#: In the key value: a typed character, not a key code.  Above every Unicode
+#: codepoint (0x10FFFF), so the character is still there underneath.
+KEY_TEXT         = 1 << 21
 
 
 def K(k: int) -> int:
@@ -103,6 +113,35 @@ def key_is_pfx(k: int) -> bool:
     return bool(k & KEY_PREFIX_BIT)
 
 
+def key_text(ch) -> int:
+    """Encode a typed character, given as itself or as its codepoint.
+
+    ``K(ord(c))`` is the same thing for ASCII and Latin-1; from KEY_MIN up only
+    this is right (see KEY_TEXT)."""
+    code = ord(ch) if isinstance(ch, str) else ch
+    return K(code | KEY_TEXT if code >= curses.KEY_MIN else code)
+
+
+def key_char(k) -> str:
+    """The character the key *k* types, ``''`` when it types none.
+
+    Looking printable is not enough to go on: the curses key codes are
+    printable codepoints too (KEY_MOUSE is 409, ``'ƙ'``; F5 is 269, ``'č'``).
+    A character in their range carries KEY_TEXT, a key code never does — so
+    the mouse wheel, Backspace and the function keys are never typed."""
+    if not isinstance(k, int) or key_flags(k):
+        return ''
+    base = key_base(k)
+    if base >= KEY_TEXT:
+        base ^= KEY_TEXT
+        if base < curses.KEY_MIN or base > sys.maxunicode:
+            return ''
+    elif base >= curses.KEY_MIN:
+        return ''
+    ch = chr(base)
+    return ch if base >= 32 and ch.isprintable() else ''
+
+
 def key_csi(*seq) -> int:
     """Encode an ESC + byte-sequence key (e.g. CSI sequences).
     Each element of seq is a char or byte value.
@@ -114,20 +153,57 @@ def key_csi(*seq) -> int:
 
 
 # Word-jump key codes, shared by the editor bindings and LineInputBar:
-# Ctrl+Left/Right (443/444 and terminfo variants), Alt+b/f, and Alt+Left/Right
-# as ESC [D / ESC [1;3D (xterm) / ESC [1;9D (iTerm2).
+# Ctrl+Left/Right as ESC [1;5D, Alt+b/f, and Alt+Left/Right as ESC [D /
+# ESC [1;3D (xterm) / ESC [1;9D (iTerm2) — or as Esc in front of the plain
+# arrow, what Terminal.app ("Use Option as Meta key") and iTerm2 ("Esc+")
+# send: Esc + KEY_LEFT when curses knows the arrow's sequence, Esc Esc [ D
+# when it does not (the same two forms as Alt+Up/Down in TEXT_EDIT_BINDINGS).
+#
+# A modified cursor key is bound by its escape sequence, never by the number
+# curses gives it: that number is assigned per terminfo entry and moves when
+# the entry changes (see KeyCodec.unfold, which turns it back into the
+# sequence).  The bare numbers here and in TEXT_EDIT_BINDINGS are older than
+# that — 443/444 are PDCurses' CTL_LEFT/CTL_RIGHT, the rest were read off one
+# terminal or another — and stay for the curses that has no terminfo to ask
+# and as targets a --key-remap may already name.
 WORD_LEFT_KEYS = (
     K(443), K(541), K(542), key_alt(ord('b')),
     key_csi('[', 'D'),
     key_csi('[', '1', ';', '3', 'D'),
+    key_csi('[', '1', ';', '5', 'D'),
     key_csi('[', '1', ';', '9', 'D'),
+    key_alt(curses.KEY_LEFT), key_csi(27, '[', 'D'),
 )
 WORD_RIGHT_KEYS = (
     K(444), K(552), K(556), K(557), key_alt(ord('f')),
     key_csi('[', 'C'),
     key_csi('[', '1', ';', '3', 'C'),
+    key_csi('[', '1', ';', '5', 'C'),
     key_csi('[', '1', ';', '9', 'C'),
+    key_alt(curses.KEY_RIGHT), key_csi(27, '[', 'C'),
 )
+
+#: Shift + a cursor key: the sequence xterm sends → the curses constant.
+#:
+#: Unlike Alt and Ctrl, Shift has constants of its own (KEY_SR, KEY_SLEFT …),
+#: the same in every terminfo entry, and the bindings are written in them.  But
+#: curses only hands one over when the entry lists the sequence — xterm's and
+#: Ghostty's do, the tmux-256color and screen-256color ones need not, and there
+#: the same bytes arrive unread, as a code nothing is bound to.  So the
+#: sequence is folded into the constant (KeyCodec.fold) and Shift+Up is one
+#: code everywhere.
+SHIFT_SEQUENCES = {
+    key_csi('[', '1', ';', '2', 'A'): K(curses.KEY_SR),
+    key_csi('[', '1', ';', '2', 'B'): K(curses.KEY_SF),
+    key_csi('[', '1', ';', '2', 'C'): K(curses.KEY_SRIGHT),
+    key_csi('[', '1', ';', '2', 'D'): K(curses.KEY_SLEFT),
+    key_csi('[', '1', ';', '2', 'H'): K(curses.KEY_SHOME),
+    key_csi('[', '1', ';', '2', 'F'): K(curses.KEY_SEND),
+    key_csi('[', '2', ';', '2', '~'): K(curses.KEY_SIC),
+    key_csi('[', '3', ';', '2', '~'): K(curses.KEY_SDC),
+    key_csi('[', '5', ';', '2', '~'): K(curses.KEY_SPREVIOUS),
+    key_csi('[', '6', ';', '2', '~'): K(curses.KEY_SNEXT),
+}
 
 # On a Mac whose terminal does not send Option as Meta (Terminal.app "Use
 # Option as Meta key" off, iTerm2 "Option key: Normal") Option+R types ® instead
@@ -160,7 +236,7 @@ the terminal settings:
 """ + MAC_OPTION_SETTINGS + """
 
 A symbol can also be bound to its Alt combo with `--key-remap` (see
-Key remapping): `"696:457"` makes `®` act as Alt+R, `"32896:465"` `†`
+Key remapping): `"696:457"` makes `®` act as Alt+R, `"8421504:465"` `†`
 as Alt+T — only if you never type the character, since it is then a
 command everywhere, in pasted text included."""
 
@@ -304,10 +380,8 @@ Navigation
 Selection
   `Shift+Arrows`
       Extend selection
-  `Shift+Ctrl+Left / Right`
-      Select by word
   `Shift+Alt+Left / Right`
-      Select by word (alternate)
+      Select by word
   `Shift+Home / End`
       Select to line start / end
   `Cmd+Shift+Left / Right`
@@ -1202,15 +1276,13 @@ class LineInputBar:
         self.cursor = c + len(text)
         return True
 
-    def _edit_key(self, key, is_text: bool = True) -> bool:
+    def _edit_key(self, key) -> bool:
         """Apply a text-editing/movement key to the query; True if the query
-        text changed.  key is in the bitfield format produced by Editor._encode_key.
+        text changed.  key is in the bitfield format produced by KeyCodec.
 
-        *is_text* says whether the key came from a character the user typed.
-        Pass False for anything read as a curses constant and it will not be
-        inserted as text — the editing and movement keys are still handled, and
-        they must be: KEY_BACKSPACE (263) and friends are codes that look
-        perfectly printable (see :meth:`TextArea.insert_printable`)."""
+        Only a typed character is inserted (:func:`key_char`); the editing and
+        movement keys are handled by their codes, KEY_BACKSPACE (263) and
+        friends included — codes that would look perfectly printable."""
         c = self.cursor
         if key == K(curses.KEY_LEFT):
             self.cursor = max(0, c - 1)
@@ -1256,12 +1328,11 @@ class LineInputBar:
             return False
         if key == K(ord('\x16')):  # Ctrl+V — paste the clipboard at the cursor
             return self._paste()
-        if is_text and key_flags(key) == 0:
-            base = key_base(key)
-            if base >= 32 and chr(base).isprintable():
-                self.query = self.query[:c] + chr(base) + self.query[c:]
-                self.cursor = c + 1
-                return True
+        ch = key_char(key)
+        if ch:
+            self.query = self.query[:c] + ch + self.query[c:]
+            self.cursor = c + 1
+            return True
         return False
 
 
@@ -1446,7 +1517,7 @@ class InputBar(LineInputBar):
 
     def handle_key(self, key) -> Optional[str]:
         """Returns 'submit', 'cancel', or None.
-        key is in the bitfield format produced by Editor._encode_key."""
+        key is in the bitfield format produced by KeyCodec."""
         if key == K(27):  # Escape — closes the history list first
             if self.history_popup.active:
                 self.history_popup.close()
@@ -1538,7 +1609,7 @@ class SearchBar(LineInputBar):
 
     def handle_key(self, key, buf: 'TextBuffer') -> Optional[str]:
         """Returns 'close', 'next', 'prev', or None.
-        key is in the bitfield format produced by Editor._encode_key."""
+        key is in the bitfield format produced by KeyCodec."""
         if key == K(27):  # Escape
             return 'close'
         if key in (K(curses.KEY_ENTER), K(ord('\n')), K(ord('\r'))):
@@ -1743,15 +1814,14 @@ class SelectPopup:
         self._refilter()
 
     def _filter_char(self, key):
-        if key_flags(key) == 0:
-            base = key_base(key)
-            if base >= 32 and chr(base).isprintable():
-                self.filter_text += chr(base)
-                self._refilter()
+        ch = key_char(key)
+        if ch:
+            self.filter_text += ch
+            self._refilter()
 
     def handle_key(self, key) -> Optional[str]:
         """Returns 'insert', 'cancel', or None.
-        key is in the bitfield format produced by Editor._encode_key."""
+        key is in the bitfield format produced by KeyCodec."""
         if key == K(27):  # Escape
             return 'cancel'
         elif key in (K(curses.KEY_ENTER), K(ord('\n')), K(ord('\r'))):
@@ -1984,7 +2054,7 @@ class RunningPopup:
 
     def handle_key(self, key) -> Optional[str]:
         """Returns 'cancel' on ESC, None otherwise.
-        key is in the bitfield format produced by Editor._encode_key."""
+        key is in the bitfield format produced by KeyCodec."""
         if key == K(27):
             # on_cancel first: it needs to know what is running, and cancelling
             # the task is what tears that state down.
@@ -2406,11 +2476,9 @@ class InfoPopup:
             elif key in (K(curses.KEY_BACKSPACE), K(ord('\x7f')), K(ord('\b'))):
                 self._search_query = self._search_query[:-1]
                 self._compile_search()
-            elif key_flags(key) == 0:
-                base = key_base(key)
-                if base >= 32 and chr(base).isprintable():
-                    self._search_query += chr(base)
-                    self._compile_search()
+            elif key_char(key):
+                self._search_query += key_char(key)
+                self._compile_search()
             return None                               # never closes while typing
 
         # ── Copy the page text; checked before every "any key closes" branch ─
@@ -3126,8 +3194,16 @@ TEXT_EDIT_BINDINGS = (
     (Fn.SEL_MOVE_DOWN,   [K(curses.KEY_SF)],                     'Extend selection down', ''),
     (Fn.SEL_MOVE_LEFT,   [K(curses.KEY_SLEFT)],                  'Extend selection left', ''),
     (Fn.SEL_MOVE_RIGHT,  [K(curses.KEY_SRIGHT)],                 'Extend selection right', ''),
-    (Fn.MOVE_UP_5,       [K(578)],                               'Move 5 lines up',       'Alt+Up'),
-    (Fn.MOVE_DOWN_5,     [K(537)],                               'Move 5 lines down',     'Alt+Down'),
+    # Alt+Up/Down three ways: the xterm sequence (ESC [1;3A), and Esc in front
+    # of the plain arrow — what Terminal.app ("Use Option as Meta key") and
+    # iTerm2 ("Esc+") send.  That one reaches us as Esc + KEY_UP when curses
+    # knows the arrow's sequence, as Esc Esc [ A when it does not.
+    (Fn.MOVE_UP_5,       [K(578), key_csi('[', '1', ';', '3', 'A'),
+                          key_alt(curses.KEY_UP), key_csi(27, '[', 'A')],
+                                                                 'Move 5 lines up',       'Alt+Up'),
+    (Fn.MOVE_DOWN_5,     [K(537), key_csi('[', '1', ';', '3', 'B'),
+                          key_alt(curses.KEY_DOWN), key_csi(27, '[', 'B')],
+                                                                 'Move 5 lines down',     'Alt+Down'),
     # Home/End also arrive as raw escape sequences: ncurses only turns one into
     # KEY_HOME/KEY_END when terminfo lists that exact form (xterm-256color lists
     # \EOH / \EOF), and tmux sends \E[1~ / \E[4~ instead, which would otherwise
@@ -3146,14 +3222,16 @@ TEXT_EDIT_BINDINGS = (
     (Fn.PAGE_DOWN,       [K(curses.KEY_NPAGE)],                  'Page down',             ''),
     (Fn.SEL_PAGE_UP,     [K(curses.KEY_SPREVIOUS)],              'Select page up',        ''),
     (Fn.SEL_PAGE_DOWN,   [K(curses.KEY_SNEXT)],                  'Select page down',      ''),
-    (Fn.FILE_START,      [K(549)],                               'Go to file start',      '^Home'),
-    (Fn.FILE_END,        [K(544)],                               'Go to file end',        '^End'),
+    (Fn.FILE_START,      [K(549), key_csi('[', '1', ';', '5', 'H')],
+                                                                 'Go to file start',      '^Home'),
+    (Fn.FILE_END,        [K(544), key_csi('[', '1', ';', '5', 'F')],
+                                                                 'Go to file end',        '^End'),
     (Fn.WORD_LEFT,       list(WORD_LEFT_KEYS),                   'Move word left',        '^Left / Alt+b'),
     (Fn.WORD_RIGHT,      list(WORD_RIGHT_KEYS),                  'Move word right',       '^Right / Alt+f'),
-    (Fn.SEL_WORD_LEFT,   [K(553), K(559), K(558), K(600), K(602)],
-                                                                 'Select word left',      ''),
-    (Fn.SEL_WORD_RIGHT,  [K(568), K(574), K(573), K(601), K(603)],
-                                                                 'Select word right',     ''),
+    (Fn.SEL_WORD_LEFT,   [K(553), K(559), K(558), K(600), K(602),
+                          key_csi('[', '1', ';', '4', 'D')],     'Select word left',      'Shift+Alt+Left'),
+    (Fn.SEL_WORD_RIGHT,  [K(568), K(574), K(573), K(601), K(603),
+                          key_csi('[', '1', ';', '4', 'C')],     'Select word right',     'Shift+Alt+Right'),
     (Fn.COPY,            [K(ord('\x03'))],                       'Copy',                  '^C'),
     (Fn.PASTE,           [K(ord('\x16'))],                       'Paste',                 '^V'),
     (Fn.UNDO,            [K(ord('\x1a'))],                       'Undo',                  '^Z'),
@@ -3164,7 +3242,8 @@ TEXT_EDIT_BINDINGS = (
     (Fn.BACKSPACE,       [K(curses.KEY_BACKSPACE), K(ord('\x7f')), K(ord('\b'))],
                                                                  'Delete char backward',  'Backspace'),
     (Fn.DELETE,          [K(curses.KEY_DC)],                     'Delete char forward',   'Del'),
-    (Fn.DELETE_WORD_FWD, [K(608)],                               'Delete word forward',   'Alt+Del'),
+    (Fn.DELETE_WORD_FWD, [K(608), key_csi('[', '3', ';', '3', '~')],
+                                                                 'Delete word forward',   'Alt+Del'),
     (Fn.KILL_WORD_BWD,   [key_alt(127), key_alt(ord('\b')), key_alt(curses.KEY_BACKSPACE)],
                                                                  'Delete word backward',  'Alt+Backspace'),
     (Fn.DELETE_LINE,     [K(ord('\x15'))],                       'Clear current line',    '^U / Cmd+Backspace'),
@@ -3291,34 +3370,23 @@ class TextArea:
 
     # ── Key handling ─────────────────────────────────────────────────────────
 
-    def handle_key(self, key, is_text: bool = True) -> bool:
+    def handle_key(self, key) -> bool:
         """Apply *key* to the field; True when it was consumed.
 
-        *key* is in the bitfield format produced by Editor._encode_key.
-        *is_text* says whether it came from a character the user typed rather
-        than a special key — pass False for anything read as a curses constant,
-        or it may be inserted as text (see :meth:`insert_printable`)."""
+        *key* is in the bitfield format produced by KeyCodec."""
         fn = self.keymap.get(key)
         if fn is not None:
             getattr(self, fn.value)()
             return True
-        return self.insert_printable(key, is_text)
+        return self.insert_printable(key)
 
-    def insert_printable(self, key, is_text: bool = True) -> bool:
-        """Insert *key* as a character, if that is what it is.
-
-        Looking printable is not enough to go on: curses key constants live in
-        the printable Unicode range too (KEY_MOUSE is 409, ``'ƙ'``; F5 is 269,
-        ``'č'``), and they cannot be told apart by value — typed ``'ā'`` is 257,
-        the same as KEY_MIN.  Only the caller knows, hence *is_text*."""
-        if not is_text:
-            return False
-        # After encoding, printable chars have no flags and base >= 32
-        if isinstance(key, int) and key_flags(key) == 0:
-            base = key_base(key)
-            if base >= 32 and chr(base).isprintable():
-                self.buf.insert_char(chr(base))
-                return True
+    def insert_printable(self, key) -> bool:
+        """Insert *key* as a character, if that is what it is — a key code is
+        not, however printable its number looks (see :func:`key_char`)."""
+        ch = key_char(key)
+        if ch:
+            self.buf.insert_char(ch)
+            return True
         return False
 
     def _invalidate(self, from_row: int = 0) -> None:
@@ -4453,19 +4521,30 @@ class StatusPrompt:
 class KeyCodec:
     """Turns what curses hands over into the bitfield code the app binds to.
 
-    Four steps, always in this order:
+    Five steps, always in this order:
 
     ``normalize``
         get_wch() returns a ``str`` for every character, control characters
-        included; a single-character one becomes its ordinal so the rest of the
-        chain compares ints throughout.
+        included; a single-character one becomes a number so the rest of the
+        chain compares ints throughout.  This is the one place that still
+        knows a typed character from a key code, so it is where a character
+        in the key codes' range gets its mark (KEY_TEXT).
     ``resolve``
         an Esc is followed up — Alt combos and CSI sequences arrive as several
-        reads and are packed into one value here.
+        reads and are packed into one value here.  A sequence curses had
+        already swallowed into a key code of its own (Alt+Up, Ctrl+Home …) is
+        unfolded back into the same value, see :meth:`unfold`.
     ``encode``
         that value moves into the bitfield described at the top of this module.
+    ``fold``
+        Shift + a cursor key that curses did not read becomes the curses
+        constant it has (SHIFT_SEQUENCES).
     ``remap``
         the user's ``--key-remap`` table has the last word.
+
+    What comes out of ``fold`` is the key's own code, :attr:`pressed`: one
+    number for one key, whatever the terminfo entry.  It is what debug mode
+    shows and what a ``--key-remap`` entry names on its left.
 
     It also owns the tmux-style prefix: :meth:`arm_prefix` after the trigger
     key, and the next key comes back with ``KEY_PREFIX_BIT`` set.
@@ -4486,6 +4565,11 @@ class KeyCodec:
         self.idle_timeout_ms = idle_timeout_ms
         #: raw code → the code it is treated as (--key-remap / DBCLS_KEY_REMAP)
         self.remap_table: dict = {}
+        #: extended curses code → its packed escape sequence, 0 for a code
+        #: terminfo has no sequence for (see :meth:`unfold`)
+        self._unfolded: dict = {}
+        #: The key decoded last, by its own code — before the user's table.
+        self.pressed: int = 0
         #: Whether the prefix trigger was the last key seen.
         self.prefix_pending = False
 
@@ -4493,10 +4577,12 @@ class KeyCodec:
 
     @staticmethod
     def normalize(key):
-        """A one-character ``str`` becomes its ordinal; everything else passes
-        through (curses constants already arrive as ints)."""
+        """A one-character ``str`` becomes its ordinal — with KEY_TEXT from
+        KEY_MIN up, where an ordinal would read as a key code; everything else
+        passes through (curses constants already arrive as ints)."""
         if isinstance(key, str) and len(key) == 1:
-            return ord(key)
+            code = ord(key)
+            return code | KEY_TEXT if code >= curses.KEY_MIN else code
         return key
 
     def resolve(self, key):
@@ -4506,9 +4592,19 @@ class KeyCodec:
         into one integer, stopping at an alphabetic terminator (the
         conventional CSI final byte) or at the timeout.  No special case for
         ``[``: the same loop handles a simple Alt combo and a CSI sequence.
-        Returns ``('alt', packed)``, or plain 27 for a bare Esc."""
+        Returns ``('alt', packed)``, or plain 27 for a bare Esc.
+
+        Alt + a character outside ASCII is that character, whole: getch()
+        hands its UTF-8 bytes over one at a time, and the first of them reads
+        as a letter of Latin-1 — so the loop used to stop there, Alt+я was
+        Alt+Ñ along with every other letter that begins with the byte D1, and
+        the rest of the character was left behind for the next read.
+
+        A key that is not Esc passes through, unless it is a sequence curses
+        read on its own — that one comes back in the same ``('alt', packed)``
+        form (:meth:`unfold`)."""
         if key != 27:
-            return key
+            return self.unfold(key)
 
         packed = 0
         self.stdscr.timeout(self.ESCAPE_TIMEOUT_MS)
@@ -4517,6 +4613,10 @@ class KeyCodec:
                 b = self.stdscr.getch()
                 if b == -1:
                     break
+                if not packed and 0xC2 <= b <= 0xF4:
+                    char = self._rest_of_character(b)
+                    if char is not None:
+                        return ('alt', self.normalize(char))
                 packed = (packed << 8) | b
                 if chr(b).isalpha():
                     break
@@ -4526,6 +4626,72 @@ class KeyCodec:
         if packed == 0:
             return 27  # bare ESC
         return ('alt', packed)
+
+    def _rest_of_character(self, lead: int) -> Optional[str]:
+        """The character whose UTF-8 encoding begins with the byte *lead*,
+        the rest of it read from the terminal; None when what follows does
+        not complete one (a terminal that is not sending UTF-8), and then
+        *lead* is a byte like any other."""
+        data = bytes([lead])
+        for _ in range(1 if lead < 0xE0 else 2 if lead < 0xF0 else 3):
+            b = self.stdscr.getch()
+            if not (isinstance(b, int) and 0x80 <= b <= 0xBF):
+                if isinstance(b, int) and b != -1:
+                    try:
+                        curses.ungetch(b)   # not ours: back for the next read
+                    except Exception:
+                        pass
+                return None
+            data += bytes([b])
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+
+    def unfold(self, key):
+        """An extended key code, turned back into the escape sequence it stands
+        for — ``('alt', packed)``, exactly what :meth:`resolve` makes of the
+        same bytes when curses does not know them.
+
+        Alt+Up, Ctrl+Home and the other modified cursor keys have no curses
+        constant.  ncurses numbers them above ``KEY_MAX`` by the position of
+        ``kUP3``, ``kHOM5`` … among the extended capabilities of the terminal's
+        terminfo entry, so the number is good for one version of one entry and
+        nothing else: Ghostty 1.4 added two capabilities and Alt+Up went from
+        578 to 580, while under xterm-256color the same key may be 566.  The
+        name is the stable part, and terminfo gives the sequence for the name
+        — the one thing every xterm-like terminal agrees on, whether or not
+        its entry lists the key.  So that is what the bindings are written in
+        (``key_csi``).
+
+        Anything else passes through: the keys curses has constants for, a
+        code with no sequence to its name (PDCurses has no terminfo at all),
+        and a typed character — 'ș' is 537, kHOM5 under xterm-256color, and
+        only its mark says it is not Ctrl+Home."""
+        if not isinstance(key, int) or key <= curses.KEY_MAX or key >= KEY_TEXT:
+            return key
+        packed = self._unfolded.get(key)
+        if packed is None:
+            packed = self._unfolded[key] = self._sequence_of(key)
+        return ('alt', packed) if packed else key
+
+    @staticmethod
+    def _sequence_of(code: int) -> int:
+        """The bytes terminfo lists for the extended key *code*, packed the way
+        :meth:`resolve` packs them (Esc dropped); 0 when there are none."""
+        try:
+            name = curses.keyname(code)
+            seq = curses.tigetstr(name.decode('ascii')) if name else None
+        except Exception:
+            # No such code, no terminfo behind this curses, setupterm() not
+            # called yet: all of them mean "leave the key as it is".
+            return 0
+        if not seq or len(seq) < 2 or seq[:1] != b'\x1b':
+            return 0
+        packed = 0
+        for b in seq[1:]:
+            packed = (packed << 8) | b
+        return packed
 
     @staticmethod
     def encode(key) -> int:
@@ -4543,15 +4709,67 @@ class KeyCodec:
         # Plain int: curses constant, ASCII code, bare ESC (27), etc.
         return key << 2
 
+    @staticmethod
+    def fold(key: int) -> int:
+        """Shift + a cursor key that arrived as its escape sequence, as the
+        curses constant for it (SHIFT_SEQUENCES); any other code as it is."""
+        return SHIFT_SEQUENCES.get(key, key)
+
     def remap(self, key: int) -> int:
         """The code *key* is bound as, after the user's remap table."""
         return self.remap_table.get(key, key)
 
+    def finish(self, key) -> int:
+        """resolve → encode → fold → remap, for a key already normalized —
+        the callers look at it in between, to take the mouse and a terminal
+        resize out.  Leaves the key's own code in :attr:`pressed`."""
+        self.pressed = self.fold(self.encode(self.resolve(key)))
+        return self.remap(self.pressed)
+
     def decode(self, key) -> int:
-        """normalize → resolve → encode → remap, for a key that is not a mouse
-        event (those are read out of curses before this and re-enter as plain
-        movement keys or as KEY_MOUSE)."""
-        return self.remap(self.encode(self.resolve(self.normalize(key))))
+        """The whole chain, for a key that is not a mouse event (those are
+        read out of curses before this and re-enter as plain movement keys or
+        as KEY_MOUSE)."""
+        return self.finish(self.normalize(key))
+
+    def renumbered(self, key: int) -> Optional[int]:
+        """What the code *key* is called now, when it is one that no longer
+        arrives from the keyboard; None for a code that still does.
+
+        For a ``--key-remap`` entry written before two things changed: a
+        modified cursor key used to be the number terminfo gave it (Ctrl+Up
+        was K(568) under xterm-256color) and is its escape sequence now
+        (:meth:`unfold`); a character used to be its bare ordinal and carries
+        KEY_TEXT now.  Either way the old number is one nothing produces any
+        more, and the entry would sit in the table doing nothing, silently.
+
+        Up to KEY_MAX a number can be both: 402 was 'ƒ' and is KEY_SRIGHT.
+        The entry is still good for the key, and which of the two it was
+        written for there is no telling — so it is left alone, or every remap
+        of Shift+Tab (353, 'š') would be called out at each start.  Only a
+        number curses has no key for (411 to 511 under ncurses) can have
+        meant nothing but the character."""
+        base = key_base(key)
+        if key & KEY_ESC_BIT or base < curses.KEY_MIN or base >= KEY_TEXT:
+            return None
+        unfolded = self.unfold(base)
+        if unfolded != base:
+            now = self.fold(self.encode(unfolded))
+        elif (self._is_key_code(base, unknown=base <= curses.KEY_MAX)
+                or not key_char(key_text(base))):
+            return None     # a key this curses names, or nothing we can name
+        else:
+            now = key_text(base)
+        return now | (key & KEY_PREFIX_BIT)
+
+    @staticmethod
+    def _is_key_code(code: int, unknown: bool = False) -> bool:
+        """Whether curses has a key of this number (it names the ones it has);
+        *unknown* when it cannot be asked."""
+        try:
+            return bool(curses.keyname(code))
+        except Exception:
+            return unknown
 
     # ── The tmux-style prefix ────────────────────────────────────────────────
 
@@ -4569,11 +4787,14 @@ class KeyCodec:
     def take_prefix(self, key: int) -> int:
         """*key* arrived while the prefix was armed: tag it and disarm.
 
-        The prefix bit is kept even when the combination is remapped, so a
-        prefixed key can never collide with the unprefixed one; remapping runs
-        again afterwards so that a prefixed code can itself be remapped."""
+        *key* is the key's own code (:attr:`pressed`), not what the table makes
+        of that key: Ctrl+X Tab is one combination, with one code, whether or
+        not Tab alone is remapped.  The combination then goes through the
+        table once, as itself — so it can be remapped, and can never collide
+        with the unprefixed key."""
         self.disarm_prefix()
-        return self.remap(key | KEY_PREFIX_BIT)
+        self.pressed = key | KEY_PREFIX_BIT
+        return self.remap(self.pressed)
 
     def add_remap(self, raw: int, treated_as: int) -> None:
         """Treat the key code *raw* as *treated_as* from now on."""
@@ -4635,9 +4856,6 @@ class EditorShell:
         self.extra_help_pages: dict = {}
         # Full-screen overlays pushed over the editor (see push_overlay).
         self._overlays: list = []
-        # Whether the key being dispatched came from typed text (see _dispatch).
-        self._key_is_text: bool = False
-
         self._register_default_functions()
         self._register_default_keybindings()
 
@@ -4847,14 +5065,6 @@ class EditorShell:
     def active_overlay(self):
         """The topmost pushed overlay, or None."""
         return self._overlays[-1] if self._overlays else None
-
-    @property
-    def last_key_was_text(self) -> bool:
-        """Whether the key being dispatched is a character the user typed, as
-        opposed to a special key read as a curses constant.  Widgets must
-        consult this before inserting a key as text — see
-        :meth:`TextArea.insert_printable`."""
-        return getattr(self, '_key_is_text', False)
 
     def _get_overlay(self):
         """The overlay to render this frame instead of the normal editor view,
@@ -5203,9 +5413,10 @@ class EditorShell:
         # every keyboard layout, Alt+P on a Cyrillic one arrives as Alt+з.
         add(Fn.COMMAND_PALETTE, K(ord('\x10')))      # Ctrl+P
         add(Fn.TOGGLE_FOLD,     K(ord('\x12')))      # Ctrl+R
-        # Ctrl+Shift+arrow as the raw CSI sequence: the terminfo codes for it
-        # (kLFT6/kRIT6) already belong to select-word-left/right, so only the
-        # escape-sequence form is free.  Ctrl+X arrow always works.
+        # Ctrl+Shift+arrow, by its escape sequence like every modified cursor
+        # key (KeyCodec.unfold) — whether the terminal's terminfo lists it as
+        # kLFT6/kRIT6 or not.  Ctrl+X arrow is there for a terminal that keeps
+        # the combination to itself.
         add(Fn.NEXT_TAB,        [key_csi('[', '1', ';', '6', 'C'), key_pfx(curses.KEY_RIGHT)])
         add(Fn.PREV_TAB,        [key_csi('[', '1', ';', '6', 'D'), key_pfx(curses.KEY_LEFT)])
         add(Fn.SWITCH_TAB,      key_pfx(curses.KEY_DOWN))        # Ctrl+X Down
@@ -5314,17 +5525,16 @@ class EditorShell:
         # get_wch() hands back a str for text the user actually typed and an int
         # for everything else.  That is the only thing telling the two apart —
         # curses constants sit inside the printable Unicode range (KEY_MOUSE is
-        # 409, 'ƙ'), so a key code must never be inserted as a character on the
-        # strength of looking printable.  See _handle_printable.
-        self._key_is_text = isinstance(key, str) and len(key) == 1
-
+        # 409, 'ƙ') — and normalize() keeps it in the code itself (KEY_TEXT), so
+        # that a key code is never inserted as a character on the strength of
+        # looking printable, and a character never runs a key's command.
         key = self.keys.normalize(key)
         if key == curses.KEY_MOUSE:
             key = self._dispatch_mouse()
             if key is None:
                 return
 
-        key = self.keys.remap(self.keys.encode(self.keys.resolve(key)))
+        key = self.keys.finish(key)
 
         if key == K(curses.KEY_RESIZE):
             # Not something the user pressed — the terminal changed size, or
@@ -5345,7 +5555,7 @@ class EditorShell:
 
         # tmux-style prefix handling (KEY_PREFIX_TRIGGER)
         if self.keys.prefix_pending:
-            key = self.keys.take_prefix(key)
+            key = self.keys.take_prefix(self.keys.pressed)
         elif key == KEY_PREFIX_TRIGGER:
             self.keys.arm_prefix()
             return
@@ -5407,8 +5617,25 @@ class EditorShell:
             self.renderer.status_notification = None
             self.renderer.status_notification_error = False
         if self._debug_mode:
-            flags = ('ALT ' if key_is_alt(key) else '') + ('PFX ' if key_is_pfx(key) else '')
-            self.renderer.debug_text = f'key={key} raw={flags}{key_base(key)}'
+            self.renderer.debug_text = self._debug_key_text(key)
+
+    def _debug_key_text(self, key: int) -> str:
+        """What debug mode says about the key being dispatched.
+
+        The code shown is the key's own — the one to put on the left of a
+        ``--key-remap`` entry — not what the table turned it into: a remapped
+        key used to show its target, and its own code could only be found out
+        by taking the remap away.  The target follows when there is one."""
+        own = self.keys.pressed
+        base = key_base(own)
+        # A character carries the mark with Alt in front of it too.  A packed
+        # escape sequence is as large a number, but not one in this range: it
+        # would have to begin with a byte from space to '0', and none does.
+        is_text = KEY_TEXT + curses.KEY_MIN <= base <= KEY_TEXT + sys.maxunicode
+        flags = (('ALT ' if key_is_alt(own) else '') + ('PFX ' if key_is_pfx(own) else '')
+                 + ('TEXT ' if is_text else ''))
+        text = f'key={own} raw={flags}{base ^ KEY_TEXT if is_text else base}'
+        return text if key == own else f'{text} → {key}'
 
     def _toggle_debug_mode(self) -> None:
         self._debug_mode = not self._debug_mode
@@ -5555,7 +5782,7 @@ class EditorShell:
     # ── Printable character ───────────────────────────────────────────────────
 
     def _handle_printable(self, key):
-        self.doc.textarea.insert_printable(key, self.last_key_was_text)
+        self.doc.textarea.insert_printable(key)
 
     # ── Key dispatch ──────────────────────────────────────────────────────────
 
@@ -5755,15 +5982,13 @@ class EditorShell:
                     continue
                 if key == -1:
                     continue
-                self._key_is_text = isinstance(key, str) and len(key) == 1
                 key = self.keys.normalize(key)
                 if key == curses.KEY_MOUSE:
                     continue            # nothing here to click on
                 if key == curses.KEY_RESIZE:
                     self.renderer.resize()
                     continue
-                key = self.keys.remap(
-                    self.keys.encode(self.keys.resolve(key)))
+                key = self.keys.finish(key)
                 action = bar.handle_key(key)
                 if action == 'submit':
                     return bar.query

@@ -36,7 +36,7 @@ from .skills import (
     skill_system_section, skill_task_message,
 )
 
-#: Keys, as encoded by Editor._encode_key.  Ctrl rather than Alt for the
+#: Keys, as encoded by KeyCodec.  Ctrl rather than Alt for the
 #: letters: a control code is the same on every keyboard layout, whereas Alt+T
 #: on a Cyrillic layout arrives as Alt+е and matches nothing.  Alt+Enter is not
 #: affected — Enter is not a letter — and stays as the send key.
@@ -1380,7 +1380,7 @@ class ChatWindow:
             if self.code_area.text.strip():
                 self._finish_code_edit()
         else:
-            self.code_area.handle_key(key, self.editor.last_key_was_text)
+            self.code_area.handle_key(key)
 
     def _discard_question(self) -> None:
         """Drop a pending question because nothing is waiting for it any more —
@@ -1451,10 +1451,7 @@ class ChatWindow:
             return
         if self.commands.run_key(key):
             return
-        # is_text: the editor turns the mouse wheel and the function keys into
-        # key codes that look like printable characters; without this the
-        # focused field would type them (KEY_MOUSE is 'ƙ').
-        self.panes[self.focus].handle_key(key, self.editor.last_key_was_text)
+        self.panes[self.focus].handle_key(key)
 
     def handle_click(self, mx: int, my: int) -> None:
         """A click focuses the pane it landed in and puts the cursor there."""

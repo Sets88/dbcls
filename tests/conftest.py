@@ -93,6 +93,8 @@ sys.modules['plotext'] = MagicMock()
 curses_mock = MagicMock()
 curses_mock.COLORS = 256
 curses_mock.COLOR_PAIRS = 256
+curses_mock.KEY_MIN = 0o401     # KeyCodec.normalize: a character from here up is marked
+curses_mock.KEY_MAX = 0o777     # KeyCodec.unfold: codes above it are terminfo's
 sys.modules['curses'] = curses_mock
 
 

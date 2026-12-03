@@ -381,8 +381,8 @@ DB_HELP_DATABASE = """\
   `Ctrl+Shift+←` / `Ctrl+Shift+→`
       Previous / next tab, with one tab per configured connection
       (the bar at the top appears as soon as there are two).  `Ctrl+X ←`
-      and `Ctrl+X →` do the same in terminals that send Ctrl+Shift+arrow
-      as a key code of its own; a click on a tab switches to it too
+      and `Ctrl+X →` do the same where the terminal keeps Ctrl+Shift+arrow
+      to itself; a click on a tab switches to it too
   `Ctrl+X ↓`
       Pick a tab from a list (also `Switch to tab…` in the palette)
   `Ctrl+N`
@@ -450,7 +450,9 @@ DB_HELP_KEY_REMAP = """\
       Same via environment variable
   Example: `"36:1412,1412:36"`
       Swap Tab and Shift+Tab
-  Tip: enable debug mode (`Ctrl+D`) to see key codes
+  Tip: enable debug mode (`Ctrl+D`) to see key codes — a key shows
+  its own code (the A of a pair), a remapped one also what it acts
+  as: `key=36 raw=9 → 1412`
 
 Alt on macOS
   When the terminal types a symbol for Option (`®` for `Option+R`)
@@ -2030,14 +2032,26 @@ class DbEditor(EditorShell):
         bar — a print() here would land across the screen."""
         if not remap_str:
             return
+        renumbered = []
         try:
             for pair in remap_str.split(','):
                 key, seq = pair.split(':')
-                self.keys.add_remap(int(key), int(seq))
+                key, seq = int(key), int(seq)
+                self.keys.add_remap(key, seq)
+                now = self.keys.renumbered(key)
+                if now is not None:
+                    renumbered.append(f'{key} is now {now}')
         except Exception:
             self.set_status_notification(
                 f'Invalid key remap string: {remap_str!r} (expected from:to[,from:to...])',
                 error=True)
+            return
+        if renumbered:
+            # An entry written for the earlier key codes names a number no key
+            # produces any more: say so, rather than let it do nothing quietly.
+            self.set_status_notification(
+                '--key-remap: key codes changed — ' + ', '.join(renumbered)
+                + ' (Ctrl+D shows the code of a key)', error=True)
 
     def _toggle_readonly(self):
         super()._toggle_readonly()

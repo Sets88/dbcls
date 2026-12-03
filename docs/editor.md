@@ -15,7 +15,7 @@
 | `Alt+s` | Show list of open VisiData sheets |
 | `Ctrl+l` | Ask a model about the query under the cursor (see [LLM Chat](llm.md); bound only when configured) |
 | `Ctrl+p` | Open command palette (run any editor command by name) |
-| `Ctrl+Shift+←` / `Ctrl+Shift+→` | Previous / next tab, one per configured connection (see [Multiple connections and tabs](configuration.md#multiple-connections-and-tabs)). `Ctrl+x ←` / `Ctrl+x →` do the same where the terminal sends Ctrl+Shift+arrow as its own key code |
+| `Ctrl+Shift+←` / `Ctrl+Shift+→` | Previous / next tab, one per configured connection (see [Multiple connections and tabs](configuration.md#multiple-connections-and-tabs)). `Ctrl+x ←` / `Ctrl+x →` do the same where the terminal keeps Ctrl+Shift+arrow to itself |
 | `Ctrl+n` | Open the `New tab…` menu — a tab on a connection that is already open, or `+ New connection…` to describe a new database |
 | `Ctrl+r` | Toggle folding of `>>>` ... `<<<` blocks (see [Fold Blocks](#fold-blocks)) |
 | `Ctrl+g` | Open a file from the current directory |
@@ -139,7 +139,46 @@ as shown in debug mode (see below). The example above swaps Tab (`36`) and Shift
 
 Press `Ctrl+d` inside the editor to enable debug mode — the key code of every pressed key will be shown in the status bar. Press `Ctrl+d` again to turn it off.
 
+The code shown is the key's own — the number to put on the left of a `from:to` pair. A key that
+is already remapped shows what it acts as after an arrow: with `36:1412` in force, Tab shows
+`key=36 raw=9 → 1412`.
+
 You can also open the help (`F1` / `Alt+h`) while debug mode is active to see a full list of all registered keybindings with their codes at the bottom of the help page.
+
+**What a code stands for:**
+
+No two keys share a code, and the modified keys below keep theirs from one terminal to the
+next.
+
+- A typed character and a key never share a code, even where the numbers behind them are the
+  same — `ą` is 261 and so is the Right arrow. Debug mode marks the character with `TEXT`:
+  `key=8389652 raw=TEXT 261` against `key=1044 raw=261`.
+- `Alt` / `Ctrl` with an arrow, `Home`, `End`, `Ins`, `Del`, `PgUp` or `PgDn` is the code of the
+  escape sequence the terminal sends (`Ctrl+Up` is `1566671951109`), whether or not the
+  terminal's terminfo entry knows the key.
+- `Shift` with the same keys is one code too (`Shift+Up` is `1348`), including under the
+  `tmux-256color` / `screen-256color` entries, where it used to arrive as a different one that
+  nothing was bound to.
+- `Alt` with a letter outside ASCII is the code of that letter: `Alt+я` is `8393021`, shown as
+  `raw=ALT TEXT 1103`. It used to be the code of the first byte the terminal sends for the
+  letter, so half of the Cyrillic alphabet was `833` and the other half `837`.
+
+Where two terminals send different bytes for what you think of as the same combination — `Alt+←`
+is `Esc` `[1;3D` in xterm, `Esc` `[1;9D` in iTerm2, `Esc` followed by the plain arrow with
+*Option as Meta* — each has its own code, and the commands are bound to all of them.
+
+**Codes that changed:** modified cursor keys used to be numbered by the terminfo entry
+(`Ctrl+Up` was `2272` under `xterm-256color` and something else elsewhere), and a character
+outside Latin-1 used to be its bare number (`†` was `32896`). An entry written in those numbers
+no longer matches anything; dbcls says so at startup and names the new code.
+
+Two kinds of entry are not reported, because the number in them is still a key's:
+
+- A number that was a character and a key at once — `1608` was `ƒ` and is `Shift+→`, `1412` was
+  `š` and is `Shift+Tab` (the characters numbered 257 to 410). The entry goes on working for the
+  key; if it was written for the character, replace the number with the one debug mode shows
+  when the character is typed.
+- `Alt` with a letter outside ASCII, see above: `833` and `837` are `Alt+Ð` and `Alt+Ñ` now.
 
 ## Alt on macOS
 
@@ -165,7 +204,7 @@ code with [`--key-remap`](#key-remapping) by someone who never types it, e.g.
 `®` → `Alt+r` and `†` → `Alt+t`:
 
 ```bash
-dbcls --key-remap "696:457,32896:465" mydb.sql
+dbcls --key-remap "696:457,8421504:465" mydb.sql
 ```
 
 ## Tmux-Style Prefix Key (Ctrl+X)
@@ -173,6 +212,8 @@ dbcls --key-remap "696:457,32896:465" mydb.sql
 `Ctrl+x` works as a tmux-like prefix key: the next key pressed within 1 second is combined
 with it into a `Ctrl+x <key>` combination that has its own key code (marked with a `PFX`
 flag in debug mode). If no key follows within 1 second, the prefix is simply cancelled.
+The combination is made of the key itself: `Ctrl+x Tab` is the same code whether or not `Tab`
+alone is remapped.
 
 Prefix combinations have no default bindings — they exist to give you extra remappable
 key codes, which is handy when the terminal or a tmux/ssh setup swallows some

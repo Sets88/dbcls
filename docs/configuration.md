@@ -136,7 +136,7 @@ named connections follow.
 
 | Action | How |
 |--------|-----|
-| Next / previous tab | `Ctrl+Shift+→` / `Ctrl+Shift+←`, or `Ctrl+X →` / `Ctrl+X ←` in terminals that send Ctrl+Shift+arrow as a key code of its own (it is `select word left/right` there) |
+| Next / previous tab | `Ctrl+Shift+→` / `Ctrl+Shift+←`, or `Ctrl+X →` / `Ctrl+X ←` where the terminal keeps Ctrl+Shift+arrow to itself |
 | Pick a tab from a list | `Ctrl+X ↓`, or `Switch to tab…` in the command palette (`Ctrl+P`). A click on a tab works too |
 | Open another tab | `Ctrl+N`, the `+` button left of line 1, or `New tab…` in the command palette — pick a connection that is already open, or `+ New connection…` to describe a new database. A tab always carries the name of its connection, so a second tab on the same one is labelled `mysql01#2`, a third `mysql01#3`, and each opens a database connection of its own |
 | Close the current tab | `Close tab` in the command palette. Its connection goes with it (a config file that describes the connection keeps it, and the next dbcls opens it again). Closing the last tab quits |

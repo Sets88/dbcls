@@ -399,9 +399,9 @@ class TestTabs:
         assert ed.popup.active
         assert [item.label for item in ed.popup.items][1:] == ['one', 'two']
 
-    def test_select_word_keeps_its_terminfo_codes(self):
-        # Ctrl+Shift+arrow also arrives as kLFT6/kRIT6 on some terminals; those
-        # stay with select-word-left/right (see the binding comment).
+    def test_select_word_keeps_its_legacy_codes(self):
+        # Bare numbers from before modified cursor keys were bound by their
+        # escape sequence (KeyCodec.unfold): kept, a --key-remap may name them.
         ed = make_shell('one')
         assert ed.commands.keys[K(600)] == 'sel_word_left'
         assert ed.commands.keys[K(601)] == 'sel_word_right'

@@ -12,7 +12,10 @@ from dbcls.editor import (
     K,
     KEY_PREFIX_TRIGGER,
     key_alt,
+    key_char,
+    key_csi,
     key_pfx,
+    key_text,
 )
 from tests.fakes import make_shell
 
@@ -78,6 +81,20 @@ class TestRemapConfig:
         captured = capsys.readouterr()
         assert captured.out == '' and captured.err == ''
         assert 'Invalid key remap' in ed.renderer.status_notification
+
+    def test_the_docs_examples_raise_no_notice(self):
+        ed = self._editor('36:1412,1412:36,42:457,696:457')
+        assert ed.renderer.status_notification is None
+
+    def test_a_code_from_the_earlier_numbering_is_named_with_its_new_one(self, monkeypatch):
+        """`†` used to be 32896, its bare ordinal; nothing produces that number
+        any more, and an entry that silently stopped working is exactly what
+        must not happen."""
+        import curses
+        monkeypatch.setattr(curses, 'keyname', lambda code: b'')
+        ed = self._editor('32896:465')
+        assert f'32896 is now {key_text("†")}' in ed.renderer.status_notification
+        assert ed.keys.remap_table[32896] == 465    # still there, as written
         assert ed.renderer.status_notification_error is True
 
 
@@ -143,15 +160,43 @@ class TestTextVsSpecialKeys:
     def test_a_typed_character_is_text(self):
         ed = make_editor()
         ed._dispatch('x')
-        assert ed.last_key_was_text is True
-        ed.textarea.insert_printable.assert_called_with(K(ord('x')), True)
+        ed.textarea.insert_printable.assert_called_with(K(ord('x')))
 
     def test_a_special_key_is_not_text(self):
-        import curses
         ed = make_editor()
-        ed._dispatch(curses.KEY_F0)
-        assert ed.last_key_was_text is False
-        assert ed.textarea.insert_printable.call_args[0][1] is False
+        ed._dispatch(269)                               # F5, which is also 'č'
+        key = ed.textarea.insert_printable.call_args[0][0]
+        assert key == K(269) and key_char(key) == ''
+
+    def test_the_character_of_the_same_number_is(self):
+        ed = make_editor()
+        ed._dispatch('č')
+        key = ed.textarea.insert_printable.call_args[0][0]
+        assert key == key_text('č') and key_char(key) == 'č'
+
+    def test_a_typed_character_does_not_run_the_command_of_a_key(self):
+        """'ą' is 261, KEY_RIGHT: typing it used to move the cursor."""
+        ed = make_editor()
+        calls = bind(ed, 'move_right', K(261))
+        ed._dispatch('ą')
+        assert calls == []
+        ed._dispatch(261)
+        assert calls == ['move_right']
+
+    def test_a_remap_of_a_key_leaves_the_character_alone(self):
+        ed = make_editor()
+        calls = bind(ed, 'run_query', key_alt(ord('r')))
+        ed.keys.remap_table[K(261)] = key_alt(ord('r'))
+        ed._dispatch('ą')
+        assert calls == []
+
+    def test_a_character_can_be_remapped_by_its_own_code(self):
+        # `†` → Alt+T, the docs/editor.md example
+        ed = make_editor()
+        calls = bind(ed, 'browse', key_alt(ord('t')))
+        ed.keys.remap_table[key_text('†')] = key_alt(ord('t'))
+        ed._dispatch('†')
+        assert calls == ['browse']
 
 
 #: Real ncurses button masks — conftest replaces curses with a MagicMock, and
@@ -270,6 +315,17 @@ class TestTmuxPrefix:
         ed._dispatch(ENTER)
         assert calls == ['run_query']
 
+    def test_the_combo_is_made_of_the_key_itself_not_of_its_remap(self):
+        """Ctrl+X Tab is one combination with one code, whether or not Tab
+        alone is remapped — it used to become Ctrl+X Shift+Tab."""
+        ed = make_editor()
+        own = bind(ed, 'own', key_pfx(ord('\t')))
+        other = bind(ed, 'other', key_pfx(SHIFT_TAB))
+        ed.keys.remap_table[K(ord('\t'))] = K(SHIFT_TAB)
+        ed._dispatch(CTRL_X)
+        ed._dispatch('\t')
+        assert own == ['own'] and other == []
+
     def test_unbound_prefix_combo_is_swallowed(self):
         # Regression: an unbound combo must not collide with the unprefixed
         # key's action and must not insert the second key as text
@@ -290,6 +346,71 @@ class TestTmuxPrefix:
         ed.keys.prefix_pending = False  # what run() does on timeout
         ed._dispatch(ENTER)
         assert calls == ['newline']
+
+
+class TestDebugMode:
+    """Ctrl+D shows the code of each key pressed — the number a --key-remap
+    entry is written in."""
+
+    @staticmethod
+    def _editor():
+        ed = make_editor()
+        ed._dispatch('\x04')
+        return ed
+
+    def test_a_key_shows_its_code(self):
+        ed = self._editor()
+        ed._dispatch('\t')
+        assert ed.renderer.debug_text == 'key=36 raw=9'
+
+    def test_a_remapped_key_shows_its_own_code_and_what_it_acts_as(self):
+        """It used to show only the target, so the number to put on the left
+        of an entry could not be read off while the entry was in force."""
+        ed = self._editor()
+        ed.keys.remap_table[36] = 1412
+        ed._dispatch('\t')
+        assert ed.renderer.debug_text == 'key=36 raw=9 → 1412'
+
+    def test_an_alt_combo(self):
+        ed = self._editor()
+        ed.stdscr.getch.side_effect = [ord('r'), -1]
+        ed._dispatch('\x1b')
+        assert ed.renderer.debug_text == 'key=457 raw=ALT 114'
+
+    def test_alt_with_a_character_outside_ascii(self):
+        """The character, not the first byte of its encoding (D1 for 'я')."""
+        ed = self._editor()
+        ed.stdscr.getch.side_effect = list('я'.encode()) + [-1]
+        ed._dispatch('\x1b')
+        assert ed.renderer.debug_text == f'key={key_text("я") | 1} raw=ALT TEXT 1103'
+
+    def test_an_escape_sequence_is_not_taken_for_a_character(self):
+        ed = self._editor()
+        ed.stdscr.getch.side_effect = [ord(c) for c in '[3;3~'] + [-1]
+        ed._dispatch('\x1b')
+        assert ed.renderer.debug_text == f'key={key_csi(*"[3;3~")} raw=ALT {key_csi(*"[3;3~") >> 2}'
+
+    def test_a_prefix_combo(self):
+        ed = self._editor()
+        ed._dispatch(CTRL_X)
+        ed._dispatch(ENTER)
+        assert ed.renderer.debug_text == 'key=42 raw=PFX 10'
+
+    def test_a_remapped_prefix_combo(self):
+        ed = self._editor()
+        ed.keys.remap_table[42] = 457
+        ed._dispatch(CTRL_X)
+        ed._dispatch(ENTER)
+        assert ed.renderer.debug_text == 'key=42 raw=PFX 10 → 457'
+
+    def test_a_character_and_the_key_of_the_same_number_differ(self):
+        ed = self._editor()
+        ed._dispatch('ą')
+        as_text = ed.renderer.debug_text
+        ed._dispatch(261)
+        as_key = ed.renderer.debug_text
+        assert as_text == f'key={key_text("ą")} raw=TEXT 261'
+        assert as_key == 'key=1044 raw=261'
 
 
 class TestResize:

@@ -22,7 +22,7 @@ from dbcls.dbcls import (
     attach_password_provider,
     save_connections_to_config,
 )
-from dbcls.editor import K, key_alt, key_ctrl
+from dbcls.editor import K, key_alt, key_ctrl, key_text
 
 from .fakes import FakeScreen, real_curses_error  # noqa: F401
 
@@ -41,9 +41,7 @@ def make_shell(*connections, **kwargs):
     blocks = [c if isinstance(c, ConnectionConfig)
               else ConnectionConfig(id=c, engine='sqlite3', dbfilepath=':memory:')
               for c in connections]
-    shell = DbEditor(stdscr, connections=blocks, **kwargs)
-    shell._key_is_text = True   # tests type through handle_key
-    return shell
+    return DbEditor(stdscr, connections=blocks, **kwargs)
 
 
 def form_for(shell, **kwargs) -> ConnectionForm:
@@ -53,7 +51,7 @@ def form_for(shell, **kwargs) -> ConnectionForm:
 
 def type_text(form, text):
     for ch in text:
-        form.handle_key(K(ord(ch)))
+        form.handle_key(key_text(ch))
 
 
 def fill(form, **values):
@@ -123,33 +121,31 @@ class TestFields:
         assert form.fields['id'].get() == 'shop'
 
     def test_backspace_deletes(self):
-        shell = make_shell()
-        form = form_for(shell)
+        form = form_for(make_shell())
         # ^? and ^H arrive as text, KEY_BACKSPACE as a curses code — and a code
         # is exactly the case the field used to drop on the floor.
-        for key, is_text in ((K(127), True), (K(ord('\b')), True),
-                             (K(curses.KEY_BACKSPACE), False)):
+        for key in (K(127), K(ord('\b')), K(curses.KEY_BACKSPACE)):
             form.fields['id'].set('shop')
-            shell._key_is_text = is_text
             form.handle_key(key)
             assert form.fields['id'].get() == 'sho', f'backspace as {key} did nothing'
 
     def test_a_key_read_as_a_code_is_not_typed_into_the_field(self):
         # KEY_BACKSPACE and the mouse wheel are codes in the printable range;
         # only a character the user actually typed may be inserted.
-        shell = make_shell()
-        form = form_for(shell)
-        shell._key_is_text = False
+        form = form_for(make_shell())
         form.handle_key(K(263))
         assert form.fields['id'].get() == ''
 
+    def test_the_character_of_that_number_is_typed(self):
+        # 'ć' is 263 too; typed, it carries the text mark.
+        form = form_for(make_shell())
+        form.handle_key(key_text('ć'))
+        assert form.fields['id'].get() == 'ć'
+
     def test_home_and_end_move_inside_a_field(self):
-        shell = make_shell()
-        form = form_for(shell)
+        form = form_for(make_shell())
         type_text(form, 'shop')
-        shell._key_is_text = False
         form.handle_key(K(curses.KEY_HOME))
-        shell._key_is_text = True
         type_text(form, 'x')
         assert form.fields['id'].get() == 'xshop'
 

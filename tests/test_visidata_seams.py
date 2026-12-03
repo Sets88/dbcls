@@ -61,6 +61,22 @@ class TestTheModulesLoad:
             assert getattr(vd.HelpSheet, '_dbcls_help_keys_wrapped', False), 'bind_key() commands-sheet listing missing'
         ''')
 
+    def test_alt_arrows_are_bound_in_both_forms_a_terminal_sends(self):
+        """Alt+Up is kUP3 ("Alt+Up") from an xterm-like terminal and Esc + the
+        plain arrow from Terminal.app, which VisiData names by the arrow's key
+        code: "Alt+259"."""
+        run_with_real_visidata('''
+            import curses
+            import dbcls.vd_modules  # noqa: F401
+            from visidata import TableSheet, vd
+
+            vs = TableSheet('t')
+            assert (curses.KEY_UP, curses.KEY_DOWN) == (259, 258)
+            for key, longname in (('Alt+Up', 'go-up-5'), ('Alt+259', 'go-up-5'),
+                                  ('Alt+Down', 'go-down-5'), ('Alt+258', 'go-down-5')):
+                assert vd.bindkeys._get(key, vs) == longname, key
+        ''')
+
     def test_importing_it_twice_does_not_stack_the_wrappers(self):
         """The guards exist because a second wrap would recurse."""
         run_with_real_visidata('''

@@ -1,3 +1,5 @@
+import curses
+
 from visidata import Sheet, TableSheet, IndexSheet
 from visidata import ENTER
 
@@ -100,3 +102,9 @@ TableSheet.addCommand('Shift+Down3', 'go-down-5', 'cursorDown(+5)')
 TableSheet.addCommand('Shift+Up3', 'go-up-5', 'cursorDown(-5)')
 TableSheet.bindkey('Alt+Down', 'go-down-5')
 TableSheet.bindkey('Alt+Up', 'go-up-5')
+# Terminal.app ("Use Option as Meta key") and iTerm2 ("Esc+") send Alt+arrow as
+# Esc in front of the plain arrow.  VisiData names an Esc-prefixed key by
+# whatever followed it, and for a curses key code that is the bare number:
+# "Alt+259", not "Alt+Up".
+TableSheet.bindkey(f'Alt+{curses.KEY_DOWN}', 'go-down-5')
+TableSheet.bindkey(f'Alt+{curses.KEY_UP}', 'go-up-5')
