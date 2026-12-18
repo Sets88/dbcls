@@ -34,7 +34,7 @@ def get_long_description():
 
 setup(
     name='dbcls',
-    version='1.5.0',
+    version='1.5.1',
     license='BSD',
     author='Maksim Nikitenko',
     author_email='iam@sets88.com',
@@ -51,7 +51,7 @@ setup(
     zip_safe=False,
     platforms='any',
     install_requires=get_requirements(),
-    python_requires='>=3.9',
+    python_requires='>=3.10',
     url="https://github.com/Sets88/dbcls",
     entry_points={
         'console_scripts': [

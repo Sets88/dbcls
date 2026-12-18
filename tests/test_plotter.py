@@ -5,18 +5,19 @@ built from and what the `gp` prompt opens on, and they touch nothing but the
 column objects handed to them, so no VisiData sheet or plotext figure is
 involved (both are MagicMocks under conftest anyway).
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
 
 from dbcls.vd_modules import vd_plotter
 from dbcls.vd_modules.vd_plotter import (
-    BAR_MARKER, BUCKET_KEYS, PLOT_STYLES, POINT_MARKER, CompletePlotColumn,
-    CompletePlotStyle, _covered_bars, classify_plot_columns,
-    default_plot_columns, fix_plotext_time_labels,
+    BAR_MARKER, BUCKET_KEYS, MIN_HEIGHT_FOR_RANGE, PLOT_STYLES, POINT_MARKER, TICK_GAP,
+    CompletePlotColumn, CompletePlotStyle, _covered_bars, as_axis_time, classify_plot_columns,
+    default_plot_columns, fix_plotext_time_labels, label_x_axis, number_ticks,
     parse_plot_columns, plot_column_names, plot_series, plot_sheet, plot_spec,
-    resolve_plot_columns, resolve_plot_style, strip_bucket_marker)
+    resolve_plot_columns, resolve_plot_style, strip_bucket_marker, time_range_text,
+    time_ticks)
 
 #: What VisiData calls an untyped (anytype) column — `deduceType` only ever
 #: names int and float, so this is what a timestamp column starts out as.
@@ -499,3 +500,214 @@ class TestPlotextTimeLabels:
         original = clock_class.time_to_string
         assert fix_plotext_time_labels(clock_class) is False
         assert clock_class.time_to_string is original
+
+
+def hourly(start, hours):
+    return [start + timedelta(hours=h) for h in range(hours + 1)]
+
+
+def side_by_side(labels, width):
+    """Whether *labels* fit an axis *width* cells wide, the gap between them
+    included."""
+    return len(labels) * (max(map(len, labels)) + TICK_GAP) - TICK_GAP <= width
+
+
+class TestTimeTicks:
+    T0 = datetime(2026, 11, 1, 10)
+
+    def test_a_day_of_hours_is_ticked_on_the_hour_with_the_clock_alone(self):
+        ticks, labels = time_ticks(hourly(self.T0, 8), 120)
+        assert ticks == hourly(self.T0, 8)
+        assert labels == ['10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00']
+
+    def test_a_narrower_axis_takes_a_longer_step(self):
+        assert time_ticks(hourly(self.T0, 8), 60)[1] == ['10:00', '12:00', '14:00', '16:00', '18:00']
+        assert time_ticks(hourly(self.T0, 8), 30)[1] == ['12:00', '15:00', '18:00']
+        assert time_ticks(hourly(self.T0, 8), 14)[1] == ['12:00', '18:00']
+
+    def test_the_wider_the_axis_the_more_labels_and_they_always_fit(self):
+        times = hourly(self.T0, 8)
+        counts = []
+        for width in range(5, 300, 7):
+            ticks, labels = time_ticks(times, width)
+            assert len(ticks) == len(labels)
+            if labels:
+                assert side_by_side(labels, width), (width, labels)
+            counts.append(len(labels))
+        assert counts == sorted(counts)
+        assert counts[0] < counts[len(counts) // 2] < counts[-1]
+
+    def test_ticks_stand_on_round_times_whatever_the_measurements(self):
+        times = [self.T0 + timedelta(seconds=s) for s in (3, 777, 4211, 9000, 20011, 33333)]
+        ticks, labels = time_ticks(times, 120)
+        assert labels == ['11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00', '19:00']
+        assert all(min(times) <= tick <= max(times) for tick in ticks)
+
+    def test_steps_under_a_minute_show_the_seconds(self):
+        times = [self.T0 + timedelta(seconds=s) for s in range(60)]
+        assert time_ticks(times, 60)[1] == ['10:00:00', '10:00:15', '10:00:30', '10:00:45']
+
+    def test_past_midnight_the_day_is_named_but_not_the_year(self):
+        ticks, labels = time_ticks(hourly(datetime(2026, 12, 31, 20), 8), 80)
+        assert labels == ['12-31 20:00', '12-31 22:00', '01-01 00:00', '01-01 02:00', '01-01 04:00']
+
+    def test_days_are_month_and_day_within_a_year(self):
+        times = [datetime(2026, 11, 1) + timedelta(days=d) for d in range(30)]
+        assert time_ticks(times, 60)[1] == ['11-02', '11-09', '11-16', '11-23', '11-30']
+        # weekly ticks stand on Mondays
+        assert all(tick.weekday() == 0 for tick in time_ticks(times, 60)[0])
+
+    def test_days_across_a_new_year_carry_the_year(self):
+        times = [datetime(2026, 12, 25) + timedelta(days=d) for d in range(14)]
+        labels = time_ticks(times, 80)[1]
+        assert labels[0].startswith('2026-12-') and labels[-1].startswith('2027-01-')
+
+    def test_months_and_years(self):
+        times = [datetime(2026, 1, 1), datetime(2027, 2, 4)]
+        assert time_ticks(times, 78)[1] == ['2026-01', '2026-03', '2026-05', '2026-07', '2026-09', '2026-11', '2027-01']
+        times = [datetime(2015, 3, 7, 5), datetime(2027, 2, 2, 5)]
+        assert time_ticks(times, 60)[1] == ['2016', '2018', '2020', '2022', '2024', '2026']
+        assert all((tick.month, tick.day, tick.hour) == (1, 1, 0) for tick in time_ticks(times, 60)[0])
+
+    def test_one_moment_is_one_label(self):
+        assert time_ticks([self.T0], 80) == ([self.T0], ['10:00:00'])
+        assert time_ticks([datetime(2026, 11, 1)], 80) == ([datetime(2026, 11, 1)], ['2026-11-01'])
+
+    def test_a_stretch_shorter_than_the_room_for_two_labels_has_its_start(self):
+        assert time_ticks(hourly(self.T0, 8), 9) == ([self.T0], ['10:00:00'])
+
+    def test_no_room_no_labels(self):
+        assert time_ticks(hourly(self.T0, 8), 3) == ([], [])
+        assert time_ticks(hourly(self.T0, 8), -5) == ([], [])
+        assert time_ticks([], 80) == ([], [])
+
+    def test_centuries_of_data_do_not_take_forever(self):
+        ticks, labels = time_ticks([datetime(1, 1, 1), datetime(9999, 12, 31, 23, 59, 59)], 100)
+        assert 1 < len(ticks) <= 100 and side_by_side(labels, 100)
+
+    def test_times_before_1970_are_ticked_like_any_other(self):
+        ticks, labels = time_ticks(hourly(datetime(1969, 7, 20, 20), 4), 60)
+        assert labels == ['07-20 20:00', '07-20 22:00', '07-21 00:00']
+        assert ticks[0] == datetime(1969, 7, 20, 20)
+
+
+class TestAxisTime:
+    def test_a_date_is_its_midnight(self):
+        assert as_axis_time(date(2026, 11, 1)) == datetime(2026, 11, 1)
+
+    def test_a_zoned_time_keeps_the_clock_it_shows(self):
+        tokyo = timezone(timedelta(hours=9))
+        assert as_axis_time(datetime(2026, 11, 1, 10, tzinfo=tokyo)) == datetime(2026, 11, 1, 10)
+
+    def test_fractions_of_a_second_are_dropped_as_the_chart_drops_them(self):
+        assert as_axis_time(datetime(2026, 11, 1, 10, 0, 0, 999999)) == datetime(2026, 11, 1, 10)
+
+
+class TestTimeRangeText:
+    T0 = datetime(2026, 11, 1, 10)
+
+    def test_within_a_day_the_date_is_said_once(self):
+        assert time_range_text(hourly(self.T0, 8)) == '2026-11-01 10:00:00 — 18:00:00'
+
+    def test_across_days_both_ends_in_full(self):
+        assert time_range_text(hourly(self.T0, 30)) == '2026-11-01 10:00:00 — 2026-11-02 16:00:00'
+
+    def test_dates_alone_when_every_time_is_a_midnight(self):
+        days = [datetime(2026, 11, 1) + timedelta(days=d) for d in range(30)]
+        assert time_range_text(days) == '2026-11-01 — 2026-11-30'
+        # one measurement off midnight and the clock matters
+        assert time_range_text(days + [datetime(2026, 11, 30, 6)]) == '2026-11-01 00:00:00 — 2026-11-30 06:00:00'
+
+    def test_one_moment(self):
+        assert time_range_text([self.T0]) == '2026-11-01 10:00:00'
+        assert time_range_text([datetime(2026, 11, 1)]) == '2026-11-01'
+
+    def test_nothing_charted(self):
+        assert time_range_text([]) == ''
+
+
+class TestNumberTicks:
+    def test_whole_numbers_are_ticked_at_whole_numbers(self):
+        assert number_ticks(list(range(8)), 120) == (list(range(8)), ['0', '1', '2', '3', '4', '5', '6', '7'])
+
+    def test_a_narrower_axis_takes_a_longer_step(self):
+        assert number_ticks(list(range(8)), 30)[1] == ['0', '2', '4', '6']
+        assert number_ticks(list(range(8)), 8)[1] == ['0', '5']
+
+    def test_steps_are_1_2_5_times_a_power_of_ten(self):
+        ticks, labels = number_ticks([1000, 250000], 120)
+        assert labels[:3] == ['20000', '40000', '60000'] and labels[-1] == '240000'
+
+    def test_fractions_keep_the_digits_the_step_needs(self):
+        values = [i / 10 for i in range(1, 10)]
+        assert number_ticks(values, 140)[1] == ['0.10', '0.15', '0.20', '0.25', '0.30', '0.35', '0.40', '0.45', '0.50',
+                                                '0.55', '0.60', '0.65', '0.70', '0.75', '0.80', '0.85', '0.90']
+        assert number_ticks(values, 60)[1] == ['0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9']
+
+    def test_a_tick_is_not_a_sum_of_rounding_errors(self):
+        ticks, labels = number_ticks([0.1, 0.9], 60)
+        assert ticks == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+
+    def test_floats_over_a_wide_stretch_are_ticked_at_whole_numbers(self):
+        assert number_ticks([-3.5, 12.25], 60)[1] == ['-2', '0', '2', '4', '6', '8', '10', '12']
+
+    def test_the_labels_always_fit(self):
+        for values in ([0, 7], [1000, 250000], [0.1, 0.9], [-3.5, 12.25], [10 ** 9, 5 * 10 ** 9], [1e-7, 3e-7]):
+            for width in range(4, 200, 9):
+                ticks, labels = number_ticks(values, width)
+                assert len(ticks) == len(labels)
+                if labels:
+                    assert side_by_side(labels, width), (values, width, labels)
+                    assert all(min(values) <= tick <= max(values) for tick in ticks)
+
+    def test_one_value_is_one_label(self):
+        assert number_ticks([5, 5], 80) == ([5], ['5'])
+        assert number_ticks([2.5], 80) == ([2.5], ['2.5'])
+
+    def test_nothing_charted_or_no_room(self):
+        assert number_ticks([], 80) == ([], [])
+        assert number_ticks([0, 7], 0) == ([], [])
+
+
+class TestLabelXAxis:
+    T0 = datetime(2026, 11, 1, 10)
+
+    def test_times_get_their_ticks_as_plotext_reads_them_and_the_range_below(self, figure):
+        label_x_axis(hourly(self.T0, 8), [1, 2], 66, 10)
+        ticks, labels = figure.xticks.call_args.args
+        assert ticks[0] == '2026-11-01 10:00:00' and ticks[-1] == '2026-11-01 18:00:00'
+        assert labels == ['10:00', '12:00', '14:00', '16:00', '18:00']
+        figure.xlabel.assert_called_once_with('2026-11-01 10:00:00 — 18:00:00')
+
+    def test_dates_and_zoned_times_are_times_too(self, figure):
+        tokyo = timezone(timedelta(hours=9))
+        label_x_axis([date(2026, 11, 1), date(2026, 11, 30)], [1], 66, 10)
+        assert figure.xticks.call_args.args[1][0] == '11-02'
+        label_x_axis([self.T0.replace(tzinfo=tokyo), (self.T0 + timedelta(hours=8)).replace(tzinfo=tokyo)], [1], 66, 10)
+        assert figure.xticks.call_args.args[1] == ['10:00', '12:00', '14:00', '16:00', '18:00']
+
+    def test_a_low_chart_keeps_its_rows_for_the_chart(self, figure):
+        label_x_axis(hourly(self.T0, 8), [1, 2], 66, MIN_HEIGHT_FOR_RANGE - 1)
+        figure.xticks.assert_called_once()
+        figure.xlabel.assert_not_called()
+
+    def test_the_room_is_what_the_y_labels_leave(self, figure):
+        label_x_axis(hourly(self.T0, 8), [1, 2], 82, 10)
+        beside_short_labels = figure.xticks.call_args.args[1]
+        label_x_axis(hourly(self.T0, 8), [1, 123456789012345678], 82, 10)
+        assert len(figure.xticks.call_args.args[1]) < len(beside_short_labels)
+
+    def test_numbers_get_ticks_and_no_range_line(self, figure):
+        label_x_axis([0, 1, 2, 3, 4, 5, 6, 7], [1, 2], 40, 10)
+        figure.xticks.assert_called_once_with([0, 2, 4, 6], ['0', '2', '4', '6'])
+        figure.xlabel.assert_not_called()
+
+    def test_anything_else_is_left_to_plotext(self, figure):
+        for xs in (['2026-11-01 10:00:00', '2026-11-01 11:00:00'], [self.T0, 5], [None, 5], [True, False], []):
+            label_x_axis(xs, [1, 2], 66, 10)
+        figure.xticks.assert_not_called()
+        figure.xlabel.assert_not_called()
+
+    def test_no_values_up_the_side_is_no_obstacle(self, figure):
+        label_x_axis([0, 7], [None, 'x'], 40, 10)
+        figure.xticks.assert_called_once()

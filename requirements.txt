@@ -4,15 +4,25 @@
 
 # visidata is the tightest of them on purpose: vd_modules wraps internals that
 # are not public API (getkeystroke, drawSidebar/drawSidebarText,
-# ExpandedColumn.calcValue), so a minor release is a real risk.  Widening this
-# waits on a smoke test that imports the real visidata and checks the seams.
-visidata>=3.4,<3.5
+# ExpandedColumn.calcValue), so a minor release is a real risk — 3.5 changed
+# what getDeferredChanges reports, and Ctrl+S on a copied edit sheet saved
+# nothing.  The bound moves one minor at a time, once tests/test_visidata_seams.py
+# (which imports the real visidata) passes on it.
+visidata>=3.4,<3.6
 
-clickhouse-connect>=0.11,<0.12
+# The native async client (aiohttp) is what the [async] extra installs, and
+# what ClickhouseClient reads its results through, block by block.  It is the
+# only async client since 1.0, which is also where Python 3.9 was dropped.
+clickhouse-connect[async]>=1.14,<2
 aiomysql>=0.3.2,<0.4
 aiopg>=1.4,<2
+# Stays on 5.x on purpose.  6.0 is drawn by a compiled kernel and ships as
+# platform wheels only (macOS, manylinux, Windows): anywhere else pip builds
+# it from source, and installing dbcls would need a C++ compiler.  5.3.2 is
+# the last pure-Python release.  (6.x is also a different API — a figure
+# object instead of plot()/scatter() — so widening the bound is a port.)
 plotext>=5.3.2,<6
-sqlparse>=0.4.4,<0.6
+sqlparse>=0.4.4,<0.7
 
 # Not imported by dbcls itself:
 #   cryptography — aiomysql/PyMySQL needs it for MySQL 8's default

@@ -85,6 +85,8 @@ query, then a pipeline. See [LLM Chat](docs/llm.md).
 pip install dbcls
 ```
 
+Python 3.10 or newer. On Python 3.9 `pip` installs dbcls 1.5.0, the last release that runs there.
+
 Cassandra / ScyllaDB is not part of the package: it is a [driver plugin](docs/plugins.md) in this repository, loaded from a checkout.
 
 ```bash

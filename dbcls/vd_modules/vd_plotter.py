@@ -1,3 +1,4 @@
+import math
 import re
 import curses as _curses
 import plotext as plt
@@ -103,6 +104,193 @@ def to_dt_str(val):
         return val
 
     return str(val)
+
+
+# --- X axis labels -----------------------------------------------------------
+#
+# plotext labels the X axis five times however wide it is, and a time in full —
+# '2026-11-01 10:00:00' — leaves room for no more: asked for more ticks it
+# drops the labels that would touch.  So the chart picks the ticks itself: at
+# round values, as many as fit side by side, each written as short as the step
+# between them allows ('10:00' when the whole axis is one day).  What the short
+# labels leave out, the date or the year, is said once in a line under them.
+
+#: Empty cells left between two labels; plotext itself insists on one.
+TICK_GAP = 4
+
+#: A chart lower than this has no row to spare for the line under the labels.
+MIN_HEIGHT_FOR_RANGE = 8
+
+_MINUTE, _HOUR, _DAY = 60, 3600, 86400
+
+#: The steps a time axis is ticked at, in seconds, up to two weeks...
+_SECOND_STEPS = (1, 2, 5, 10, 15, 30,
+                 _MINUTE, 2 * _MINUTE, 5 * _MINUTE, 10 * _MINUTE, 15 * _MINUTE, 30 * _MINUTE,
+                 _HOUR, 2 * _HOUR, 3 * _HOUR, 6 * _HOUR, 12 * _HOUR,
+                 _DAY, 2 * _DAY, 7 * _DAY, 14 * _DAY)
+#: ...and in calendar months from there: a month, a quarter, a year, a century.
+_MONTH_STEPS = (1, 2, 3, 6) + tuple(12 * years for years in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000))
+
+# What the second-steps are counted from: a Monday, so that the weekly ticks
+# stand on Mondays and every shorter step on midnight.
+_TICK_ORIGIN = datetime(1970, 1, 5)
+
+
+def as_axis_time(value) -> datetime:
+    """*value* as the naive datetime it is charted at — the clock it shows,
+    which is what :func:`to_dt_str` hands to plotext."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None, microsecond=0)
+    return datetime(value.year, value.month, value.day)
+
+
+def _ticks_at_seconds(first: datetime, last: datetime, step: int) -> List[datetime]:
+    span = timedelta(seconds=step)
+    tick = _TICK_ORIGIN + -(-(first - _TICK_ORIGIN) // span) * span
+    ticks = []
+    while tick <= last:
+        ticks.append(tick)
+        tick += span
+    return ticks
+
+
+def _ticks_at_months(first: datetime, last: datetime, step: int) -> List[datetime]:
+    month = first.year * 12 + first.month - 1
+    if first != datetime(first.year, first.month, 1):
+        month += 1
+    month = -(-month // step) * step
+    ticks = []
+    while month < 9999 * 12 + 12:
+        tick = datetime(month // 12, month % 12 + 1, 1)
+        if tick > last:
+            break
+        ticks.append(tick)
+        month += step
+    return ticks
+
+
+def _fit(labels: Sequence[str], width: int) -> bool:
+    """Whether *labels* stand side by side on an axis *width* cells wide."""
+    longest = max(len(label) for label in labels)
+    return len(labels) * (longest + TICK_GAP) - TICK_GAP <= width
+
+
+def time_ticks(times: Sequence[datetime], width: int) -> Tuple[List[datetime], List[str]]:
+    """Where an axis *width* cells wide that runs over *times* is labelled,
+    and with what: ``(ticks, labels)``, both empty when not one label fits.
+
+    The step is the shortest of the round ones whose labels fit, and the
+    labels say only what changes from one tick to the next at that step:
+    the clock within a day, month and day beyond it, the year only when the
+    axis runs from one year into another."""
+    if not times:
+        return [], []
+    first, last = min(times), max(times)
+    one_day, one_year = first.date() == last.date(), first.year == last.year
+    span = (last - first).total_seconds()
+
+    candidates = []
+    for step in _SECOND_STEPS:
+        if span / step > width:         # more ticks than cells: not worth listing
+            continue
+        if step >= _DAY:
+            form = '%m-%d' if one_year else '%Y-%m-%d'
+        else:
+            form = '%H:%M:%S' if step < _MINUTE else '%H:%M'
+            if not one_day:
+                form = '%m-%d ' + form
+        candidates.append((_ticks_at_seconds(first, last, step), form))
+    months = (last.year - first.year) * 12 + last.month - first.month
+    for step in _MONTH_STEPS:
+        if months / step <= width:
+            candidates.append((_ticks_at_months(first, last, step), '%Y-%m' if step < 12 else '%Y'))
+
+    for ticks, form in candidates:
+        labels = [tick.strftime(form) for tick in ticks]
+        # two ticks at the least: one alone says where, not how far
+        if len(ticks) > 1 and _fit(labels, width):
+            return ticks, labels
+
+    # An axis shorter than any step, or one moment: its start, in full.
+    whole_days = all(time == datetime(time.year, time.month, time.day) for time in (first, last))
+    label = first.strftime('%Y-%m-%d' if whole_days else '%H:%M:%S' if one_day else '%m-%d %H:%M')
+    return ([first], [label]) if _fit([label], width) else ([], [])
+
+
+def time_range_text(times: Sequence[datetime]) -> str:
+    """The stretch of time *times* cover, in full: what the short labels of
+    :func:`time_ticks` leave out.  Dates alone when every time is a midnight."""
+    if not times:
+        return ''
+    first, last = min(times), max(times)
+    if all(time == datetime(time.year, time.month, time.day) for time in times):
+        start, end = first.strftime('%Y-%m-%d'), last.strftime('%Y-%m-%d')
+    else:
+        start = first.strftime('%Y-%m-%d %H:%M:%S')
+        end = last.strftime('%H:%M:%S' if first.date() == last.date() else '%Y-%m-%d %H:%M:%S')
+    return start if first == last else f'{start} — {end}'
+
+
+def number_ticks(values: Sequence[Any], width: int) -> Tuple[List[Any], List[str]]:
+    """:func:`time_ticks` for a numeric axis: ticks at multiples of 1, 2 or 5
+    times a power of ten, the shortest such step whose labels fit.  Whole
+    numbers are ticked at whole numbers and written without a fraction."""
+    if not values:
+        return [], []
+    low, high = min(values), max(values)
+    whole = all(isinstance(value, int) for value in values)
+    if low == high:
+        label = str(low) if whole else f'{low:g}'
+        return ([low], [label]) if _fit([label], width) else ([], [])
+
+    exponent = math.floor(math.log10(high - low))
+    for power in range(exponent - 3, exponent + 2):
+        if whole and power < 0:
+            continue
+        for factor in (1, 2, 5):
+            # the step is factor * 10**power, kept as integers: a tick is
+            # index * factor scaled once, not a sum of rounding errors
+            scale = 10 ** abs(power)
+            step = factor * scale if power >= 0 else factor / scale
+            start, end = math.ceil(low / step), math.floor(high / step)
+            if end - start + 1 < 2 or end - start + 1 > width:
+                continue
+            if power >= 0:
+                ticks = [index * factor * scale for index in range(start, end + 1)]
+                labels = [str(tick) for tick in ticks]
+            else:
+                ticks = [index * factor / scale for index in range(start, end + 1)]
+                labels = [f'{tick:.{-power}f}' for tick in ticks]
+            if _fit(labels, width):
+                return ticks, labels
+    return [], []
+
+
+def label_x_axis(xs: Sequence[Any], ys: Sequence[Any], width: int, height: int) -> None:
+    """Tick the X axis of the current plotext figure for the values *xs*,
+    drawn *width* x *height* cells with *ys* up the side.
+
+    Times and numbers are ticked here; an axis holding anything else, or a
+    mix, is left to plotext — the untyped column accepted for X can hold
+    what only plotext knows how to place, or refuses to."""
+    # The canvas is narrower than the figure by the labels of the Y axis and
+    # the two sides of the frame.  plotext writes those labels itself, so
+    # their width is an estimate: a label too many is dropped by plotext.
+    numbers = [y for y in ys if _is_number(y)]
+    side = max((len(f'{y:.1f}') for y in (min(numbers), max(numbers))), default=4) if numbers else 4
+    room = width - side - 2
+
+    if xs and all(isinstance(x, (datetime, date)) for x in xs):
+        times = [as_axis_time(x) for x in xs]
+        ticks, labels = time_ticks(times, room)
+        if ticks:
+            plt.xticks([to_dt_str(tick) for tick in ticks], labels)
+        if height >= MIN_HEIGHT_FOR_RANGE:
+            plt.xlabel(time_range_text(times))
+    elif xs and all(_is_number(x) for x in xs):
+        ticks, labels = number_ticks(xs, room)
+        if ticks:
+            plt.xticks(ticks, labels)
 
 
 def resolve_plot_style(name) -> str:
@@ -580,11 +768,13 @@ plotext chart built from the columns typed at the `gp` prompt: `x[,bucket],y` or
 
         single = len(series) == 1 and spec.bucket_col is None
         shown = []
+        charted_xs = []
         for index, (label, points) in enumerate(series):
             if index in self._hidden_buckets:
                 continue
 
             points_sorted = sorted(points, key=lambda p: p[0])
+            charted_xs.extend(p[0] for p in points_sorted)
             dates = [to_dt_str(p[0]) for p in points_sorted]
             vals = [p[1] for p in points_sorted]
 
@@ -594,10 +784,14 @@ plotext chart built from the columns typed at the `gp` prompt: `x[,bucket],y` or
 
         plot_series(self.style, shown)
 
-        # Built before the title goes up: if a series cannot be drawn, the
-        # error owns the screen and no title is left hanging above it.
         top = 1 if self.title else 0
         plt.plotsize(window_width - 1, window_height - 1 - top)
+        # Read back rather than assumed: plotext draws no larger than the
+        # terminal it finds, whatever it is asked for.
+        label_x_axis(charted_xs, [y for _xs, ys, _kw in shown for y in ys], *plt.plot_size())
+
+        # Built before the title goes up: if a series cannot be drawn, the
+        # error owns the screen and no title is left hanging above it.
         chart_str = plt.build()
 
         # For some reason visidata unable to render "─" symbol

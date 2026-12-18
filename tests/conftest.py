@@ -28,8 +28,28 @@ class _MockVDSheet:
         pass
 
 
+class ModuleMock(MagicMock):
+    """A MagicMock standing in for a whole module, safe to monkeypatch.
+
+    A MagicMock makes up an attribute the first time it is asked for and keeps
+    it among its children, not in its ``__dict__``.  pytest 9's
+    ``monkeypatch.setattr`` puts back what the ``__dict__`` held, so to it such
+    an attribute was never there: the undo deletes it, and a MagicMock remembers
+    a deleted attribute as deleted for good.  One test patching
+    ``curses.color_pair`` then took it away from every test that ran after.
+
+    Here a made-up attribute becomes a real one the moment it is made up, so
+    there is something to put back.  Children are of the same class, which
+    covers ``visidata.vd.sheets`` and the like."""
+
+    def __getattr__(self, name):
+        value = super().__getattr__(name)
+        self.__dict__[name] = value
+        return value
+
+
 # Create a mock visidata module with necessary components
-visidata_mock = MagicMock()
+visidata_mock = ModuleMock()
 visidata_mock.Sheet = type('Sheet', (_MockVDSheet,), {})
 visidata_mock.TableSheet = type('TableSheet', (_MockVDSheet,), {})
 visidata_mock.BaseSheet = type('BaseSheet', (_MockVDSheet,), {})
@@ -72,25 +92,25 @@ visidata_mock.deduceType = MagicMock()
 visidata_mock.Progress = MagicMock()
 
 # Mock external dependencies before any dbcls modules are imported
-aiomysql_mock = MagicMock()
+aiomysql_mock = ModuleMock()
 aiomysql_mock.InterfaceError = type('InterfaceError', (Exception,), {})
 aiomysql_mock.MySQLError = type('MySQLError', (Exception,), {})
 sys.modules['aiomysql'] = aiomysql_mock
 sys.modules['visidata'] = visidata_mock
-sys.modules['visidata.color'] = MagicMock()
+sys.modules['visidata.color'] = ModuleMock()
 # vd_aggregators reaches into this submodule for PercentileAggregator, which
 # visidata does not re-export at the top level
-sys.modules['visidata.aggregators'] = MagicMock()
+sys.modules['visidata.aggregators'] = ModuleMock()
 # vd_macro_sheet: MacroSheet, which visidata does not re-export either
-sys.modules['visidata.macros'] = MagicMock()
+sys.modules['visidata.macros'] = ModuleMock()
 # vd_keys: Command, likewise
-sys.modules['visidata.settings'] = MagicMock()
-sys.modules['plotext'] = MagicMock()
+sys.modules['visidata.settings'] = ModuleMock()
+sys.modules['plotext'] = ModuleMock()
 
 # curses: a MagicMock with the few values that are read as numbers rather than
 # just passed back to curses.  Without them ColorManager's `curses.COLORS >= 256`
 # raises instead of picking a palette.
-curses_mock = MagicMock()
+curses_mock = ModuleMock()
 curses_mock.COLORS = 256
 curses_mock.COLOR_PAIRS = 256
 curses_mock.KEY_MIN = 0o401     # KeyCodec.normalize: a character from here up is marked

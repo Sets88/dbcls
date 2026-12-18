@@ -1,8 +1,11 @@
 import asyncio
+import atexit
+import concurrent.futures
 import logging
 import threading
 import uuid
-from typing import Optional
+import weakref
+from typing import List, Optional
 
 import clickhouse_connect
 
@@ -17,10 +20,33 @@ logging.getLogger('urllib3.connectionpool').setLevel(logging.ERROR)
 
 logger = logging.getLogger(__name__)
 
-# How often the reader thread's row counter is picked up and handed to the
-# running overlay.  It is also how often the awaiting coroutine gets a chance
-# to notice that the task was cancelled.
-PROGRESS_INTERVAL = 0.05
+#: How long the program waits at exit for its ClickHouse sessions to close.
+EXIT_CLOSE_TIMEOUT = 1.0
+
+#: Every ClickhouseClient alive, for :func:`_close_at_exit`.
+_clients: 'weakref.WeakSet[ClickhouseClient]' = weakref.WeakSet()
+
+
+def _close_at_exit() -> None:
+    """Close the sessions still open when the program ends.
+
+    The driver's client holds an aiohttp session, and one that is merely
+    dropped at exit says so: "Unclosed client session" and "Unclosed
+    connector", logged as errors from its destructor — two lines in DBCLS_LOG
+    at the end of every run, in a file kept for what went wrong.  A session
+    is closed by a coroutine on the loop it was opened on, and dbcls' loop
+    runs in a daemon thread that is still there at this point; a client whose
+    loop has stopped (a script's ``asyncio.run``) is past closing, and left."""
+    closing = []
+    for client in list(_clients):
+        loop = client._loop
+        if client._opened and loop is not None and loop.is_running():
+            closing.append(asyncio.run_coroutine_threadsafe(client.close(), loop))
+    if closing:
+        concurrent.futures.wait(closing, timeout=EXIT_CLOSE_TIMEOUT)
+
+
+atexit.register(_close_at_exit)
 
 
 class ClickhouseClient(ShowCommandsMixin, ClientClass):
@@ -49,12 +75,19 @@ class ClickhouseClient(ShowCommandsMixin, ClientClass):
         # query_id of the statement currently in flight — what request_cancel
         # kills.  Written by the worker loop, read by the UI thread.
         self._query_id: Optional[str] = None
+        # Every client connect() has opened and nobody has closed yet, and the
+        # loop they were opened on — the only place they can be closed.
+        self._opened: List = []
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        _clients.add(self)
 
     async def get_table_columns(self, table_name: str, database: str = None):
         result = await self._execute(f'DESCRIBE {self.get_table_ref(table_name, database or self.dbname)}')
         return [f"{row['name']}" for row in result.data]
 
     async def connect(self):
+        await self._close_stale()
+        self._loop = asyncio.get_running_loop()
         self.connection = await clickhouse_connect.get_async_client(
             host=self.host,
             port=self.port,
@@ -63,6 +96,29 @@ class ClickhouseClient(ShowCommandsMixin, ClientClass):
             database=self.dbname,
             compress=self.compress
         )
+        self._opened.append(self.connection)
+
+    async def _close_stale(self) -> None:
+        """Close the clients left behind by ``self.connection = None``.
+
+        That assignment is how a connection is dropped — after a cancel, a
+        network error, a change of database or of compression — and it is made
+        from the UI thread as well as from here, while a client holds an
+        aiohttp session that only a coroutine on its own loop can close.  So
+        dropping stays an assignment, and the closing is done by the next
+        connect(), which is where a dropped connection is noticed anyway."""
+        stale, self._opened = self._opened, []
+        for client in stale:
+            try:
+                await client.close()
+            except Exception:
+                logger.debug('closing a dropped ClickHouse client failed', exc_info=True)
+
+    async def close(self) -> None:
+        """Drop the connection and close its session; the next query opens a
+        new one."""
+        self.connection = None
+        await self._close_stale()
 
     def toggle_compression(self) -> bool:
         """Switch connection compression on/off and return the new state.
@@ -78,29 +134,21 @@ class ClickhouseClient(ShowCommandsMixin, ClientClass):
         return await super().change_database(database)
 
     async def _run_query(self, sql: str) -> Result:
-        """Read the result block by block instead of in one blocking gulp.
+        """Read the result block by block instead of in one gulp.
 
-        clickhouse_connect's async client is a thread-pool wrapper: a plain
-        `await connection.query(...)` is a single uninterruptible chunk of
-        work, and building the row dicts out of its result used to happen in
-        the event-loop thread with no await in sight.  Cancelling the task
-        could then do nothing at all — `Task.cancel` only queues a callback on
-        that loop, and the loop was busy until the very last row was fetched
-        and converted.
+        A block is fetched and decoded off the event loop (the driver parses
+        in a worker thread and hands the rows over), so between two blocks the
+        coroutine is waiting: that is where the row count goes to the run
+        overlay and, more importantly, where a cancellation lands.  Esc then
+        returns the UI at once, and request_cancel() kills the query
+        server-side so the block being waited for never has to arrive.
 
-        Here one worker thread reads the stream and builds the rows, while the
-        coroutine only watches it: every PROGRESS_INTERVAL it hands the row
-        count to the run overlay and, more importantly, gives the cancellation
-        a place to land.  Esc then returns the UI immediately, `cancelled` asks
-        the reader to stop at the next block, and request_cancel() kills the
-        query server-side so that next block never has to arrive."""
+        One ``await connection.query(...)`` would do neither: the rows of the
+        whole result would be turned into dicts on the loop with no await in
+        sight, and a ``Task.cancel`` — a callback queued on that same loop —
+        would wait behind them."""
         query_id = f'dbcls-{uuid.uuid4()}'
-        loop = asyncio.get_running_loop()
-        # The async client's own pool: the reader thread belongs with the
-        # connection it reads from, not with the loop's default executor.
-        executor = getattr(self.connection, 'executor', None)
-        cancelled = threading.Event()
-        rows_read = [0]
+        data = []
 
         # Published before the first await: until the query starts returning
         # rows this is all request_cancel has to go on, and a heavy aggregation
@@ -113,38 +161,20 @@ class ClickhouseClient(ShowCommandsMixin, ClientClass):
             query_result = stream.source
             columns = query_result.column_names
 
-            def read_blocks():
-                data = []
-                # The `with` closes the underlying response even when the loop
-                # below is left early — and it runs in this thread, the only
-                # one that ever touches the generator.
-                with stream:
-                    for block in stream:
-                        data.extend(dict(zip(columns, row)) for row in block)
-                        rows_read[0] = len(data)
-                        if cancelled.is_set():
-                            break
-                return data
-
-            reader = loop.run_in_executor(executor, read_blocks)
-            while True:
-                done, _ = await asyncio.wait({reader}, timeout=PROGRESS_INTERVAL)
-                self.report_progress(rows_read[0])
-                if done:
-                    break
+            # The `async with` closes the response even when the loop below is
+            # left early.
+            async with stream:
+                async for block in stream:
+                    data.extend(dict(zip(columns, row)) for row in block)
+                    self.report_progress(len(data))
         except asyncio.CancelledError:
-            # Nothing is awaited here: the reader may still be blocked on a
-            # block that the killed query will never send.  It stops on its own
-            # once the read fails or it sees the flag, closing the stream on its
-            # way out.  The connection goes with it, so the next query starts on
-            # a clean one instead of one with a half-read response in it.
-            cancelled.set()
+            # The connection goes with the query, so the next one starts on a
+            # clean one instead of one with a half-read response in it.
             self.connection = None
             raise
         finally:
             self._query_id = None
 
-        data = reader.result()
         rowcount = len(data) or self._summary_rowcount(query_result.summary)
 
         return Result(data=data, rowcount=rowcount)

@@ -742,16 +742,31 @@ Editing and deleting existing rows requires the table to have a primary key; wit
         return pk
 
     def getDeferredChanges(self):
-        """VisiData's, less the rows with no cell still different from its
-        source value.  A cell edited and then edited back is no change, but
-        VisiData keeps the row in the mods with nothing left in it (it drops
-        the cells that are not isChanged, not the row), and that would become
-        an UPDATE with an empty SET — and count as a pending change for
-        VisiData's own commit.  Not for its quit guard: that one reads
-        ``hasBeenModified``, which the first edit set, so `q` still asks after
-        an edit was reverted."""
-        adds, mods, dels = super().getDeferredChanges()
-        mods = {rowid: (row, rowmods) for rowid, (row, rowmods) in mods.items() if rowmods}
+        """VisiData's ``(adds, mods, dels)``, worked out here rather than taken
+        from it, because what VisiData leaves out of the mods depends on its
+        version and neither answer is this sheet's:
+
+        - 3.4 keeps a row with no cell still different from its source value
+          (it drops the cells that are not isChanged, not the row).  A cell
+          edited and then edited back is no change, and such a row would
+          become an UPDATE with an empty SET.
+        - 3.5 keeps only the cells of the sheet's own visible columns.  The
+          edits made on a copy (`"`) are keyed by the copy's Column objects
+          (see _RowModsByName), so Ctrl+S saved none of them; and an edit in a
+          column hidden afterwards was dropped by the commit without a word.
+
+        A pending edit is a cell that is still different from its source,
+        whichever sheet and column it was made in.  The quit guard is not
+        affected: it reads ``hasBeenModified``, which the first edit set, so
+        `q` still asks after an edit was reverted."""
+        adds, dels = self._deferredAdds, self._deferredDels
+        mods = {}
+        for rowid, (row, rowmods) in self._deferredMods.items():
+            if rowid in adds or rowid in dels:
+                continue
+            changed = {col: value for col, value in rowmods.items() if self.isChanged(col, row)}
+            if changed:
+                mods[rowid] = (row, changed)
         return adds, mods, dels
 
     def pending_statements(self) -> list:

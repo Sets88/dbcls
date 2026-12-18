@@ -8,7 +8,8 @@ only by hand.
 
 VisiData is a MagicMock here (see conftest), so the sheets are built with
 ``object.__new__`` and given exactly the state these two methods read: the
-deferred-change maps VisiData fills in, the columns, and the client.
+deferred-change maps VisiData fills in, its word on which cells still differ
+from their source, the columns, and the client.
 """
 import datetime
 from decimal import Decimal
@@ -38,17 +39,22 @@ class FakeColumn:
 
 
 @pytest.fixture(autouse=True)
-def _visidata_hands_up_the_pending_state(monkeypatch):
-    """What VisiData's own getDeferredChanges would return for the sheet:
-    the maps make_sheet put on it (the mock TableSheet has no such method)."""
+def _visidata_tells_which_cells_are_changed(monkeypatch):
+    """VisiData's isChanged (the mock TableSheet has no such method): a cell in
+    the pending edits is changed unless make_sheet was told it was edited back
+    to its source value."""
     from visidata import TableSheet
-    monkeypatch.setattr(TableSheet, 'getDeferredChanges',
-                        lambda self: (self._adds, self._mods, self._dels),
+    monkeypatch.setattr(TableSheet, 'isChanged',
+                        lambda self, col, row: col not in self._edited_back,
                         raising=False)
 
 
-def make_sheet(columns, adds=None, mods=None, dels=None, pk=('id',), table='t'):
-    """An EditTableSheet holding exactly the pending state given."""
+def make_sheet(columns, adds=None, mods=None, dels=None, pk=('id',), table='t',
+               edited_back=()):
+    """An EditTableSheet holding exactly the pending state given, in the
+    three maps VisiData keeps it in.  *edited_back* lists the columns whose
+    pending value is the source value again: VisiData leaves such a cell in
+    the mods and answers False when asked whether it is changed."""
     sheet = object.__new__(EditTableSheet)
     sheet.client = Sqlite3Client(None)
     sheet.table = table
@@ -56,7 +62,10 @@ def make_sheet(columns, adds=None, mods=None, dels=None, pk=('id',), table='t'):
     sheet.pk_columns = list(pk)
     sheet.columns = columns
     sheet.visibleCols = columns
-    sheet._adds, sheet._mods, sheet._dels = adds or {}, mods or {}, dels or {}
+    sheet._deferredAdds, sheet._deferredDels = adds or {}, dels or {}
+    # _deferredMods is a property of EditTableSheet over VisiData's backing attribute
+    setattr(sheet, '__deferredMods', mods or {})
+    sheet._edited_back = list(edited_back)
     return sheet
 
 
@@ -130,25 +139,27 @@ class TestUpdates:
 
 
 class TestEditsUndoneByHand:
-    """A cell edited and then edited back to its value: VisiData's
-    getDeferredChanges drops the cell (isChanged is False) but keeps the row
-    in the mods with nothing in it, which used to come out as
-    ``UPDATE t SET  WHERE id = 1;``."""
+    """A cell edited and then edited back to its value: VisiData keeps it in
+    the pending edits though it is no longer changed (isChanged is False).
+    The row used to stay among the mods with nothing left in it, which came
+    out as ``UPDATE t SET  WHERE id = 1;``."""
 
     def test_a_row_whose_edits_were_all_reverted_produces_no_update(self):
         id_col, v = FakeColumn('id'), FakeColumn('v')
-        sheet = make_sheet([id_col, v], mods={1: ({'id': 1, 'v': 0}, {})})
+        sheet = make_sheet([id_col, v], mods={1: ({'id': 1, 'v': 0}, {v: 0})},
+                           edited_back=[v])
         assert sqls(sheet) == []
 
     def test_other_rows_still_update(self):
-        id_col, v = FakeColumn('id'), FakeColumn('v')
-        sheet = make_sheet([id_col, v], mods={1: ({'id': 1, 'v': 0}, {}),
-                                              2: ({'id': 2, 'v': 0}, {v: 1})})
-        assert sqls(sheet) == ['UPDATE `t` SET `v` = 1 WHERE `id` = 2;']
+        id_col, v, w = FakeColumn('id'), FakeColumn('v'), FakeColumn('w')
+        sheet = make_sheet([id_col, v, w], mods={1: ({'id': 1, 'v': 0}, {v: 0}),
+                                                 2: ({'id': 2, 'v': 0}, {v: 0, w: 1})},
+                           edited_back=[v])
+        assert sqls(sheet) == ['UPDATE `t` SET `w` = 1 WHERE `id` = 2;']
 
     def test_a_reverted_edit_on_a_table_without_a_key_is_not_an_error(self):
         v = FakeColumn('v')
-        sheet = make_sheet([v], mods={1: ({'v': 0}, {})}, pk=())
+        sheet = make_sheet([v], mods={1: ({'v': 0}, {v: 0})}, pk=(), edited_back=[v])
         with pytest.MonkeyPatch().context() as m:
             import dbcls.vd_modules.vd_db_browser as mod
             failures = []
@@ -158,17 +169,39 @@ class TestEditsUndoneByHand:
 
     def test_a_reverted_row_is_not_re_read_after_the_commit(self):
         id_col = FakeColumn('id', value=1)
-        sheet = make_sheet([id_col], mods={1: ({'id': 1}, {})})
+        sheet = make_sheet([id_col], mods={1: ({'id': 1}, {id_col: 1})},
+                           edited_back=[id_col])
         assert sheet.committed_rows() == ([], {})
 
     def test_a_reverted_row_is_no_pending_change_for_anyone(self):
         """VisiData's own consumers (its commit, the quit guard) ask the same
         getDeferredChanges, so the row is dropped there, not per caller."""
-        id_col, v = FakeColumn('id'), FakeColumn('v')
-        sheet = make_sheet([id_col, v], mods={1: ({'id': 1, 'v': 0}, {}),
-                                              2: ({'id': 2, 'v': 0}, {v: 1})})
+        id_col, v, w = FakeColumn('id'), FakeColumn('v'), FakeColumn('w')
+        sheet = make_sheet([id_col, v, w], mods={1: ({'id': 1, 'v': 0}, {v: 0}),
+                                                 2: ({'id': 2, 'v': 0}, {v: 0, w: 1})},
+                           edited_back=[v])
         adds, mods, dels = sheet.getDeferredChanges()
         assert list(mods) == [2]
+        assert list(mods[2][1]) == [w]
+
+    def test_a_row_being_added_or_deleted_is_not_a_modified_one(self):
+        """Its cells go out with the INSERT, or nowhere at all."""
+        id_col, v = FakeColumn('id'), FakeColumn('v')
+        sheet = make_sheet([id_col, v],
+                           adds={1: {'id': 1, 'v': 'a'}}, dels={2: {'id': 2}},
+                           mods={1: ({'id': 1, 'v': 'a'}, {v: 'a'}),
+                                 2: ({'id': 2}, {v: 'b'})})
+        assert sheet.getDeferredChanges()[1] == {}
+
+    def test_an_edit_in_a_column_the_sheet_does_not_show_is_still_pending(self):
+        """A column hidden after the edit, or the namesake column of a `"`
+        copy the edit was made on: VisiData 3.5 reports the changes of the
+        sheet's own visible columns only, and Ctrl+S saved none of these."""
+        id_col, v = FakeColumn('id'), FakeColumn('v')
+        elsewhere = FakeColumn('v')
+        sheet = make_sheet([id_col, v], mods={1: ({'id': 1}, {elsewhere: 'x'})})
+        sheet.visibleCols = [id_col]
+        assert sqls(sheet) == ["UPDATE `t` SET `v` = 'x' WHERE `id` = 1;"]
 
 
 class TestDeletes:

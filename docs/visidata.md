@@ -73,6 +73,8 @@ plot columns (x[,bucket],y): ts,action,cnt
 
 Each series is assigned a number (`1`, `2`, …) shown in the legend. Press the corresponding number key to toggle that series on/off: `1`–`9`, then `0` for the 10th, and the same keys with `Shift` for the next ten — `!` `@` `#` `$` `%` `^` `&` `*` `(` `)` toggle series 11–20.
 
+The X axis is labelled at round values — on the hour, every 15 minutes, on Mondays, at whole numbers — as many labels as fit the width of the chart, so a wider window shows more of them. A time is written as short as the step allows: `10:00` when the whole axis is one day, `11-02 10:00` across days, `11-02` for daily steps, `2026-11` and `2026` beyond that. What the short labels leave out is said once on the line below the axis, which gives the first and the last time charted in full (`2026-11-01 10:00:00 — 18:00:00`); a chart lower than 8 rows keeps that row for the chart instead.
+
 Press `v` on the chart to draw it another way. A line joins two measurements however far apart they are, so over a gap in the data it reads as values that were never there; the other styles show where the points really are:
 
 | Style | What is drawn |

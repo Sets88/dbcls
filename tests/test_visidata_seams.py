@@ -845,7 +845,10 @@ class TestPipelineMacro:
 
     def test_the_time_axis_is_labelled_with_the_times_charted(self):
         '''plotext reads a date as UTC and prints the ticks in local time: east
-        or west of Greenwich every label was off by the UTC offset.'''
+        or west of Greenwich every label was off by the UTC offset.  The chart
+        writes the labels itself now — short ones, at round times, with the
+        stretch they cover in full on the line below — and they still have to
+        be the times in the column.'''
         run_with_real_visidata('''
             import os
             import time
@@ -882,9 +885,42 @@ class TestPipelineMacro:
             vd.sync()
             scr = Screen(10, 90)
             Plot(source=vs, plot_cols=['ts', 'cnt']).draw(scr)
-            labels = scr.text().splitlines()[-1]
-            assert '2026-11-01 10:00:00' in labels and '2026-11-01 18:00:00' in labels, labels
-            assert '19:00:00' not in labels, labels
+            axis, labels, covered = scr.text().splitlines()[-3:]
+            assert labels.split() == ['10:00', '12:00', '14:00', '16:00', '18:00'], labels
+            assert covered.strip() == '2026-11-01 10:00:00 \u2014 18:00:00', covered
+            # every label stands under its tick: the first under the left end
+            # of the axis, the last under the right end
+            ticks = [at for at, ch in enumerate(axis) if ch == '+']
+            assert abs(labels.index('10:00') + 2 - ticks[0]) <= 2, (axis, labels)
+            assert abs(labels.index('18:00') + 2 - ticks[-1]) <= 3, (axis, labels)
+
+            # the wider the chart, the more of them; never one that is not a
+            # time of that day
+            counts = []
+            for width in (30, 50, 80):
+                scr = Screen(10, width)
+                Plot(source=vs, plot_cols=['ts', 'cnt']).draw(scr)
+                labels = scr.text().splitlines()[-2].split()
+                assert labels and all('10:00' <= label <= '18:00' for label in labels), (width, labels)
+                counts.append(len(labels))
+            assert counts == sorted(counts) and counts[0] < counts[-1], counts
+
+            # a chart too low for it gives the line below up, not the labels
+            scr = Screen(7, 80)
+            Plot(source=vs, plot_cols=['ts', 'cnt']).draw(scr)
+            assert scr.text().splitlines()[-1].split()[0] == '10:00', scr.text()
+
+            # numbers along the bottom: whole ones, written as such
+            rows = [{'n': n, 'v': n * n} for n in range(8)]
+            vs = visidata.PyobjSheet('numbers', source=rows)
+            vd.push(vs)
+            vs.ensureLoaded()
+            vd.sync()
+            for col in vs.columns:
+                col.type = int
+            scr = Screen(10, 80)
+            Plot(source=vs, plot_cols=['n', 'v']).draw(scr)
+            assert scr.text().splitlines()[-1].split() == ['0', '1', '2', '3', '4', '5', '6', '7'], scr.text()
         ''')
 
     def test_a_title_line_after_the_chart_titles_it(self):

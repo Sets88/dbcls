@@ -9,6 +9,7 @@ pytest.importorskip('clickhouse_connect')
 
 import clickhouse_connect  # noqa: E402
 
+from dbcls.clients import clickhouse as clickhouse_module  # noqa: E402
 from dbcls.clients.clickhouse import ClickhouseClient  # noqa: E402
 
 
@@ -47,7 +48,8 @@ class FakeQueryResult:
 
 
 class FakeStream:
-    """Stand-in for clickhouse_connect's StreamContext.
+    """Stand-in for clickhouse_connect's StreamContext, read the way the
+    native async client is: ``async with`` / ``async for``.
 
     Blocks are handed out one at a time; a *gate* event, if given, holds the
     stream back before the block with that index — which is how a query that
@@ -61,18 +63,22 @@ class FakeStream:
         self.closed = False
         self.blocks_read = 0
 
-    def __enter__(self):
+    async def __aenter__(self):
         return self
 
-    def __exit__(self, *exc_info):
+    async def __aexit__(self, *exc_info):
         self.closed = True
 
-    def __iter__(self):
-        for i, block in enumerate(self.blocks):
-            if self.gate is not None and i == self.gate_before:
-                self.gate.wait(2)
-            self.blocks_read += 1
-            yield block
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.blocks_read == len(self.blocks):
+            raise StopAsyncIteration
+        if self.gate is not None and self.blocks_read == self.gate_before:
+            await self.gate.wait()
+        self.blocks_read += 1
+        return self.blocks[self.blocks_read - 1]
 
 
 class FakeConnection:
@@ -191,9 +197,30 @@ class TestStreamQuery:
         assert reported[-1] == 2
 
     @pytest.mark.asyncio
+    async def test_progress_is_reported_block_by_block(self):
+        client = make_client()
+        client.connection = FakeConnection(FakeStream([[(1,), (2,)], [(3,)], [(4,), (5,)]], ('id',)))
+        reported = []
+        client.on_progress = reported.append
+
+        await client._run_query('SELECT id FROM t')
+
+        assert reported == [2, 3, 5]
+
+    @pytest.mark.asyncio
+    async def test_the_stream_is_closed_behind_the_query(self):
+        stream = FakeStream([[(1,)]], ('id',))
+        client = make_client()
+        client.connection = FakeConnection(stream)
+
+        await client._run_query('SELECT id FROM t')
+
+        assert stream.closed
+
+    @pytest.mark.asyncio
     async def test_cancel_returns_at_once_and_drops_the_connection(self):
         """Esc must not wait for the rest of the transfer."""
-        gate = threading.Event()
+        gate = asyncio.Event()
         stream = FakeStream(
             [[(1,)], [(2,)]], ('id',), gate=gate, gate_before=1
         )
@@ -210,16 +237,16 @@ class TestStreamQuery:
 
         assert client.connection is None
         assert client._query_id is None
-
-        # The reader stops at the next block and closes the stream behind it.
-        gate.set()
-        assert wait_for(lambda: stream.closed)
+        # The block being waited for never came, and the stream is closed
+        # behind the query all the same.
+        assert stream.blocks_read == 1
+        assert stream.closed
 
     @pytest.mark.asyncio
     async def test_query_id_is_published_while_the_query_runs(self):
         """request_cancel has something to kill from the moment the query is
         sent — not only once rows start arriving."""
-        gate = threading.Event()
+        gate = asyncio.Event()
         stream = FakeStream([[(1,)]], ('id',), gate=gate, gate_before=0)
         client = make_client()
         client.connection = FakeConnection(stream)
@@ -232,6 +259,117 @@ class TestStreamQuery:
         await task
 
         assert query_id.startswith('dbcls-')
+
+
+class FakeDriverClient:
+    """The driver's async client, as far as opening and closing one goes."""
+
+    def __init__(self, fail_close=False):
+        self.closed = 0
+        self.fail_close = fail_close
+
+    async def close(self):
+        self.closed += 1
+        if self.fail_close:
+            raise RuntimeError('session already gone')
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    """clickhouse_connect.get_async_client handing out FakeDriverClients; the
+    list is every client it has made, with the arguments it was asked with."""
+    made = []
+
+    async def get_async_client(**kwargs):
+        client = FakeDriverClient()
+        client.kwargs = kwargs
+        made.append(client)
+        return client
+
+    monkeypatch.setattr(clickhouse_connect, 'get_async_client', get_async_client)
+    return made
+
+
+class TestSessions:
+    """The native async client holds an aiohttp session: dropping one without
+    closing it is an "Unclosed client session" error in the log."""
+
+    @pytest.mark.asyncio
+    async def test_connect_opens_a_client_with_the_connection_settings(self, driver):
+        client = make_client(compress=False)
+
+        await client.connect()
+
+        assert client.connection is driver[0]
+        assert driver[0].kwargs == {
+            'host': 'localhost', 'port': '8123', 'username': 'user',
+            'password': 'pass', 'database': 'db', 'compress': False}
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_connection_is_closed_by_the_next_connect(self, driver):
+        client = make_client()
+        await client.connect()
+
+        # how a connection is dropped everywhere: after a cancel, a network
+        # error, toggle_compression, change_database
+        client.connection = None
+        assert driver[0].closed == 0
+        await client.connect()
+
+        assert driver[0].closed == 1
+        assert client.connection is driver[1] and driver[1].closed == 0
+
+    @pytest.mark.asyncio
+    async def test_close_drops_the_connection_and_closes_it(self, driver):
+        client = make_client()
+        await client.connect()
+
+        await client.close()
+        await client.close()
+
+        assert client.connection is None
+        assert driver[0].closed == 1
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_will_not_close_does_not_stop_the_reconnect(self, driver):
+        client = make_client()
+        await client.connect()
+        driver[0].fail_close = True
+        client.connection = None
+
+        await client.connect()
+
+        assert client.connection is driver[1]
+
+    def test_sessions_left_open_are_closed_at_exit(self, driver):
+        """dbcls' loop runs in a daemon thread for the life of the program."""
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            client = make_client()
+            asyncio.run_coroutine_threadsafe(client.connect(), loop).result(2)
+
+            clickhouse_module._close_at_exit()
+
+            assert driver[0].closed == 1
+            assert client.connection is None
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(2)
+            loop.close()
+
+    @pytest.mark.asyncio
+    async def test_a_client_whose_loop_has_stopped_is_left_alone_at_exit(self, driver):
+        client = make_client()
+        await client.connect()
+        client._loop = asyncio.new_event_loop()     # one that is not running
+        try:
+            clickhouse_module._close_at_exit()
+        finally:
+            client._loop.close()
+
+        assert driver[0].closed == 0
 
 
 class TestRequestCancel:
